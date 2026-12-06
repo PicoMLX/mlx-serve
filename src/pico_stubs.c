@@ -61,5 +61,6 @@ char *jinja_render_chat(const char *template_str, const char *messages_json, con
     if (out_len != NULL) *out_len = 0;
     return NULL;
 }
+void jinja_set_clock(long long unix_seconds) { (void)unix_seconds; }
 void jinja_str_free(char *s) { (void)s; }
 const char *jinja_last_error(void) { return "chat templates are not rendered by this library"; }
