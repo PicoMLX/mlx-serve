@@ -7,11 +7,15 @@ const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const generate_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
+const nextThinkOpen = @import("../chat/reasoning/split.zig").nextThinkOpen;
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
+const responses_mod = @import("responses/model.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const mlx_engine = @import("../engines/mlx.zig");
 const Stream = @import("../engines/stream.zig").Stream;
+const abi = @import("../../abi/engine.zig");
+const crt = @import("../../sdk/util/crt.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -35,6 +39,7 @@ const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCall
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const appendRawToolDump = @import("../chat/tools/pipeline.zig").appendRawToolDump;
 const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const StopStream = @import("../chat/stops.zig").StopStream;
 const emitConstrainedChat = @import("chat_completions.zig").emitConstrainedChat;
@@ -71,6 +76,10 @@ const beatStreamKeepalive = @import("../http/sse.zig").beatStreamKeepalive;
 /// Caller must `deinit`.
 pub const StreamMode = enum { regular, pld, drafter, mtp };
 
+/// How long a cancelled stream's numbers wait for the engine to stop: a decode round, or a prompt chunk, then the
+/// request's log line goes out with what it has.
+const CANCEL_STATS_WAIT_MS: i64 = 2000;
+
 /// The streamed tokens of one request, read from its `Stream` one at a time. Post-generation stats are copied in by
 /// `finalize()`.
 pub const StreamingTokenStream = struct {
@@ -99,6 +108,9 @@ pub const StreamingTokenStream = struct {
     /// Copies the request's numbers out of the stream; idempotent.
     pub fn finalize(self: *StreamingTokenStream) void {
         const s = self.stream;
+        // A client that left cancels the stream, which reads as done before the engine stops: its numbers come with
+        // the engine's `finished`, and read before it the request logged 0.0 tok/s after thousands of tokens.
+        if (s.cancelled.load(.acquire)) _ = s.awaitFinished(CANCEL_STATS_WAIT_MS);
         self.prompt_tokens = s.prompt_tokens;
         self.cached_tokens = s.cached_tokens;
         self.completion_tokens = s.completion_tokens;
@@ -254,9 +266,11 @@ pub fn handleStreamingGeneration(
         .vision_embeddings = slot_ve_s,
         .media = media,
         .cache_key = cache_key,
+        .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
+        .adapter_id = stream.adapter_id,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -780,6 +794,7 @@ pub fn handleStreamingGeneration(
                     content_after = "";
                 }
                 if (std.mem.indexOf(u8, content_after, "<|eot|>")) |et| content_after = content_after[0..et];
+                if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                 content_after = std.mem.trimStart(u8, content_after, "\n ");
                 if (content_after.len > 0) {
                     // The reasoning above this point never reaches the client,
@@ -924,7 +939,7 @@ pub fn handleStreamingGeneration(
         const norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, text_buf.items);
         defer if (norm_owned) |n| allocator.free(n);
         const gen_text: []const u8 = norm_owned orelse text_buf.items;
-        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, gen_text, tools_json, allow_parallel_tools) else null;
+        const found_calls = if (has_tools and shouldParseToolCalls(ts.finish_details)) try parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed), tools_json, allow_parallel_tools) else null;
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -938,8 +953,7 @@ pub fn handleStreamingGeneration(
             // generated is delivered, thinking flag or not.
             {
                 const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
-                // `budget_exhausted` means the cap was already streamed in full.
-                if (chat_mod.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                if (chat_mod.unstreamedReasoning(endReasoning(gen_text, think_split.reasoning_content, budget_exhausted, think_closed), reasoning_streamed)) |reasoning| {
                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, reasoning);
                     // Apply reasoning budget truncation if set
                     const final_reasoning = if (reasoning_budget >= 0) blk: {
@@ -962,7 +976,7 @@ pub fn handleStreamingGeneration(
 
             // Emit tool call deltas in OpenAI streaming format
             for (tool_calls, 0..) |tc, i| {
-                const tc_id = try std.fmt.allocPrint(allocator, "call_{d}_{d}", .{ chat_id, i });
+                const tc_id = try responses_mod.makeId(stream.io, allocator, "call");
                 defer allocator.free(tc_id);
                 const first_delta = try streamToolCallDelta(allocator, i, tc_id, tc.name, tc.arguments);
                 defer allocator.free(first_delta);
@@ -1045,6 +1059,25 @@ pub fn handleStreamingGeneration(
 }
 
 const StreamUsage = struct { prompt: u32, completion: u32, cached: u32, reasoning: u32 };
+
+/// The reasoning the split before a tool call may still send. Past the cap it was streamed in full. Past a thought
+/// the stream already closed, the buffer holds what followed it, streamed as content, unless a thought re-opened
+/// there and is still held: a closer with no opener before it is stray (Gemma 4 planning on after a forced close,
+/// then `<channel|>` before its call), and splitting on it handed the content back as reasoning, so the client got
+/// the plan twice.
+fn endReasoning(text: []const u8, split: ?[]const u8, budget_exhausted: bool, think_closed: bool) []const u8 {
+    if (budget_exhausted or (think_closed and nextThinkOpen(text, 0) == null)) return "";
+    return split orelse "";
+}
+
+test "endReasoning: what followed a closed thought is never resent as reasoning" {
+    const plan = "1. call the tool<channel|><|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("", endReasoning(plan, "1. call the tool", false, true));
+    const reopened = "ok <|channel>thought\nmore<|tool_call>call:f{}<tool_call|>";
+    try std.testing.expectEqualStrings("more", endReasoning(reopened, "more", false, true));
+    try std.testing.expectEqualStrings("", endReasoning("x", "past the cap", true, false));
+    try std.testing.expectEqualStrings("still thinking", endReasoning("still thinking", "still thinking", false, false));
+}
 
 /// The stream's end: the finish_reason chunk, the usage chunk when `usage` is set, then `[DONE]`.
 /// Timings ship once: on the usage chunk when one follows, else on the finish chunk (llama.cpp's
@@ -1129,4 +1162,27 @@ test "a chat stream's usage chunk reports its reasoning tokens" {
     try testing.expectEqual(@as(usize, 2), events.len);
     const usage = events[1].object.get("usage").?.object;
     try testing.expectEqual(@as(?i64, 40), if (usage.get("completion_tokens_details")) |d| d.object.get("reasoning_tokens").?.integer else null);
+}
+
+test "StreamingTokenStream.finalize: a cancelled stream reports the timings the engine's finished brings" {
+    const s = try Stream.create(testing.allocator, testing.io);
+    defer s.release();
+    s.engineHolds();
+    var ts = StreamingTokenStream.initFromStream(s, .regular, &.{});
+    s.pushToken(7);
+    try testing.expectEqual(StreamingTokenStream.NextOrIdle{ .token = 7 }, try ts.nextOrIdle(testing.allocator, 1000));
+    s.cancel();
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(st: *Stream) void {
+            crt.sleepMs(20);
+            const stats: abi.Stats = .{ .prefill_ns = 5_000_000, .decode_ns = 40_000_000 };
+            const sk = st.sink();
+            _ = sk.event(sk.ctx, 0, &abi.Event{ .kind = .finished, .reason = .cancelled, .stats = &stats });
+        }
+    }.run, .{s});
+    defer t.join();
+    ts.finalize();
+    try testing.expectEqual(@as(u64, 40_000_000), ts.decode_ns);
+    try testing.expectEqual(@as(u64, 5_000_000), ts.prefill_ns);
+    try testing.expectEqual(@as(u32, 1), ts.completion_tokens);
 }

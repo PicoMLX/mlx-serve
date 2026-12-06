@@ -841,11 +841,12 @@ test "verify rollback permits in-place KV append and restores its valid prefix" 
             defer _ = mlx.mlx_vector_array_free(vec);
             inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" }) |field| _ = mlx.mlx_vector_array_append_value(vec, @field(entry, field));
             try mlx.check(mlx.mlx_eval(vec));
+            // MLX drops an eval's input buffers in its command buffer's completion handler; until that ran, the next
+            // append sees a second reference and copies instead of donating (seen under a loaded GPU).
+            try mlx.check(mlx.mlx_synchronize(mlx.gpuStream()));
         }
     };
     try Eval.buffers(&cache.entries[0]);
-    // eval waits for a GPU event; completion handlers can still own these buffers. Settle them before testing donation.
-    try mlx.check(mlx.mlx_synchronize(stream));
     const before = mlx.mlx_array_data_uint32(cache.entries[0].keys) orelse return error.KvUnreadable;
     const address = @intFromPtr(before);
     var expected: [128]u32 = undefined;

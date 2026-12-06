@@ -46,7 +46,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 |---|---|---|
 | `--model PATH` | 必填 | 模型目录或 `.gguf` 文件的路径 |
 | `--serve` | 关闭 | 启动 HTTP 服务器 |
-| `--host ADDR` | `0.0.0.0` | 绑定地址（所有网络接口 —— 只想本机访问就设为 `127.0.0.1`） |
+| `--host ADDR` | `0.0.0.0` | 绑定地址：IPv4 地址或 `localhost`（`0.0.0.0` 为所有网络接口，`127.0.0.1` 仅限本机） |
 | `--port N` | `11234` | HTTP 服务器端口 |
 | `--prompt TEXT` | `"Hello"` | 交互模式的提示词 |
 | `--max-tokens N` | `100` | 最多生成多少 Token |
@@ -65,7 +65,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--no-mtp` / `--mtp` | 加载了 MTP 头时开启 | 禁用原生 MTP 头；`--mtp` 为兼容旧命令保留，无作用（稠密与 MoE 均默认开启） |
 | `--mtp-min-depth N` | `1` | 每轮 MTP 最少草拟的 Token 数（1..8） |
 | `--mtp-max-depth N` | auto | 每轮 MTP 最多草拟的 Token 数（1..8）；上下限相同则固定深度；`--mtp-depth` 是旧写法。草拟头数量和剩余 Token 数仍可缩短一轮。 |
-| `--mtp-history-window N` | `0`（完整） | 超过 16K Token 的提示词只为最后 N 个 Token 构建 MTP 头历史（开窗会在原版 Qwen 头上损失接受率） |
+| `--mtp-history-window N` | 完整；QSA 模型（Qwen4）超过 128K 时为 `8192` | 超过 16K Token 的提示词只为最后 N 个 Token 构建 MTP 头历史；`0` 强制完整历史（开窗会在原版 Qwen 头上损失接受率） |
 | `--dspark` | 关闭 | DeepSeek V4 自有的块并行草稿阶段（在模型之上额外约 11 GB） |
 | `--ssd-streaming` | 关闭 | 仅 ds4 / DeepSeek-V4-Flash GGUF：从 SSD 流式读取专家权重，而不是把整个模型放在内存里 |
 | `--prefill-chunk N` | `8192` | 每个预填充分块最多前向的 Token 数（还会按模型进一步自动设上限）；调低可削减预填充峰值内存 |
@@ -81,6 +81,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prefix-cache-disk N{MB,GB}` | 关闭 | SSD 层级：前缀能跨重启存活（11K Token 的重启 TTFT 从 5.9 s 降到 0.7 s） |
 | `--metrics` | 关闭 | Prometheus `/metrics` + `/` 上的实时仪表盘面板 |
 | `--api-key KEY` | 无 | 要求非 localhost 请求携带令牌（localhost 保持开放） |
+| `--api-key-file PATH` | 无 | 从文件读取密钥（适合 root/系统守护进程，密钥不出现在 argv 或环境变量中）：文件必须是服务器用户拥有的普通文件，权限 0600，去除首尾空白后非空且不超过 4095 字节；文件不合格则启动失败。`--api-key`、`--api-key-env`、`--api-key-file` 只能给一个 |
 | `--lan-share <all\|id,...>` | 关闭 | 通过 Bonjour 把列出的模型（或全部）共享到局域网 —— 只暴露推理，模型管理仍留在主机本地 |
 | `--lan-discover` | 关闭 | 发现其它 Mac 共享的模型：它们在 `/v1/models` 中以 `model@peer` 出现，请求会代理到那台 Mac |
 | `--lan-name NAME` | 主机名 | 其它 Mac 看到的 Bonjour 名称 |
