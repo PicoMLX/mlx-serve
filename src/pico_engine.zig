@@ -488,20 +488,24 @@ fn openHandle(dir: []const u8, memory_limit: i64, err: ?[*]u8, err_len: i32) ?*a
     return e;
 }
 
-/// What a memory limit replaced: the ceiling the engine's plans read, and MLX's own memory limit.
-const Replaced = struct { ceiling: ?u64, mlx_limit: usize };
+/// What a memory limit replaced: the ceiling the engine's plans read, whether it was a host's grant, and MLX's own
+/// memory limit.
+const Replaced = struct { ceiling: ?u64, host_grant: bool, mlx_limit: usize };
 
 /// Holds the model about to open to `bytes`, before it loads. Every plan the engine makes reads one ceiling, the one
 /// the server's `--gpu-ceiling-gib` sets (`system.deviceWorkingSet`): the context the model is served with, each
-/// request's admission, the wired limit and the kept prefixes. The context also keeps the engine's OS reserve
-/// (`memory_ceiling.contextCeiling`), so it is sized somewhat under the limit. MLX's buffer pool is capped on its own
+/// request's admission, the wired limit and the kept prefixes. The limit is the host's grant, and the host keeps the
+/// system's headroom, so the context is planned to the whole limit with no OS reserve of the engine's own
+/// (`memory_ceiling.contextCeiling`). Each request's admission still checks the RAM free at that moment less the
+/// reserve, since the host's accounting can't hold memory against other apps. MLX's buffer pool is capped on its own
 /// (`configureProcess`) and would sit on top of the limit; MLX's memory limit makes the pool give buffers back before
 /// the pool and the live buffers together pass it. Null, changing nothing, when `bytes` is 0 or less.
 fn limitMemory(bytes: i64) ?Replaced {
     if (bytes <= 0) return null;
     const limits = system.memoryOverrides();
-    var replaced: Replaced = .{ .ceiling = limits.static_ceiling, .mlx_limit = 0 };
+    var replaced: Replaced = .{ .ceiling = limits.static_ceiling, .host_grant = limits.host_grant, .mlx_limit = 0 };
     limits.static_ceiling = @intCast(bytes);
+    limits.host_grant = true;
     _ = mlx.mlx_set_memory_limit(&replaced.mlx_limit, @intCast(bytes));
     return replaced;
 }
@@ -509,6 +513,7 @@ fn limitMemory(bytes: i64) ?Replaced {
 fn restoreMemory(replaced: ?Replaced) void {
     const r = replaced orelse return;
     system.memoryOverrides().static_ceiling = r.ceiling;
+    system.memoryOverrides().host_grant = r.host_grant;
     var limit: usize = 0;
     _ = mlx.mlx_set_memory_limit(&limit, r.mlx_limit);
 }
@@ -811,6 +816,7 @@ export fn pico_ms_trim(h: ?*anyopaque, want_bytes: i64) i64 {
 
 const testing = std.testing;
 const env = @import("env.zig");
+const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 
 fn ignoreEvent(_: ?*anyopaque, _: ?[*]const i32, _: i32, _: i32, _: ?*const [6]i64) callconv(.c) void {}
 
@@ -840,11 +846,28 @@ test "pico_ms: calls without a model or a handle refuse, and say so" {
     try testing.expectEqual(@as(i64, 0), pico_ms_trim(null, 1));
 }
 
-/// The ceiling the engine's plans read and MLX's memory limit: what `limitMemory` changes.
-fn memoryLimits() struct { ceiling: ?u64, mlx_limit: usize } {
+/// The ceiling the engine's plans read, whether it is a host's grant, and MLX's memory limit: what `limitMemory`
+/// changes.
+fn memoryLimits() struct { ceiling: ?u64, host_grant: bool, mlx_limit: usize } {
     var mlx_limit: usize = 0;
     _ = mlx.mlx_get_memory_limit(&mlx_limit);
-    return .{ .ceiling = system.memoryOverrides().static_ceiling, .mlx_limit = mlx_limit };
+    const overrides = system.memoryOverrides();
+    return .{ .ceiling = overrides.static_ceiling, .host_grant = overrides.host_grant, .mlx_limit = mlx_limit };
+}
+
+test "pico_ms: a host's limit plans the context to all of it; a forced ceiling keeps the OS reserve" {
+    const GiB: u64 = 1 << 30;
+    const overrides = system.memoryOverrides();
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    system.osReserveOverride().* = 8 * GiB;
+    defer system.osReserveOverride().* = null;
+    overrides.* = .{ .device_working_set = 112 * GiB, .static_ceiling = 40 * GiB };
+    try testing.expectEqual(32 * GiB, memory_ceiling.contextCeiling());
+    overrides.static_ceiling = null;
+    const replaced = limitMemory(40 * GiB);
+    defer restoreMemory(replaced);
+    try testing.expectEqual(40 * GiB, memory_ceiling.contextCeiling());
 }
 
 test "pico_ms: an open that fails puts the memory limits back" {
@@ -1304,14 +1327,17 @@ test "pico_ms: with a model: a memory limit holds its context, MLX's pool and wi
     };
     try testing.expectEqual(before, memoryLimits());
 
-    // The weights, the engine's OS reserve (at most 8 GiB, kept inside the limit) and 2 GiB for requests. A Mac whose
-    // GPU holds less than that plans as before.
-    const limit = pico_ms_load_bytes(dir) + (10 << 30);
+    // The weights, the load's own room for warmup and a first KV cache (`preflight.loadRequirementBytes`: an eighth of
+    // the weights plus 1 GiB), and the rest for requests. The engine keeps no OS reserve inside a host's limit. A Mac
+    // whose GPU holds less than that plans as before.
+    const limit = pico_ms_load_bytes(dir) + (4 << 30);
     if (limit >= @as(i64, @intCast(mlx.maxRecommendedWorkingSet()))) return error.SkipZigTest;
     const h = try openTestModel(limit) orelse unreachable;
     const e: *Engine = @ptrCast(@alignCast(h));
+    try testing.expect(e.context > 0);
     try testing.expect(e.context < unlimited_context);
     try testing.expectEqual(@as(?u64, @as(u64, @intCast(limit))), memoryLimits().ceiling);
+    try testing.expect(memoryLimits().host_grant);
     try testing.expectEqual(@as(usize, @intCast(limit)), memoryLimits().mlx_limit);
     try testing.expect(mlx.wired_limit_shared.get().load(.acquire) <= limit);
 

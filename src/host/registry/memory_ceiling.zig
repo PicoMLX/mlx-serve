@@ -170,8 +170,11 @@ pub fn staticGpuMemoryCeiling() u64 {
 
 /// The ceiling a served context is decided under: the static ceiling (`deviceWorkingSet`, so a `--memory-preset`
 /// binds it) less the OS reserve. Never a live reading, so the number holds across reloads and beside other apps;
-/// the request-time memory guard handles pressure.
+/// the request-time memory guard handles pressure. A host's grant (`MemoryOverrides.host_grant`) keeps no reserve:
+/// the host left the system its headroom when it granted the limit. The request-time guard still keeps the reserve
+/// against the RAM free at that moment, which the host's accounting can't hold against other apps.
 pub fn contextCeiling() u64 {
+    if (overrides().host_grant) return staticGpuMemoryCeiling();
     return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory());
 }
 

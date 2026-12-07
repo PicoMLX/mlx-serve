@@ -263,8 +263,9 @@ pub const MachineFree = struct { idle: u64, request: u64 };
 
 /// Operator and test overrides of the machine's memory limits, shared across `-Dunits` so
 /// `mlx.applyWiredPolicy` (called from plugins too) honors `--gpu-ceiling-gib`, `--memory-preset`,
-/// and `MLX_SERVE_GPU_CEILING_MB`.
-pub const MemoryOverrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null };
+/// and `MLX_SERVE_GPU_CEILING_MB`. `host_grant` marks `static_ceiling` as a limit the app embedding the library granted
+/// (`pico_ms_open`): that app keeps the system's headroom, so the context is planned to the whole limit.
+pub const MemoryOverrides = struct { wired_limit_mb: ?u64 = null, static_ceiling: ?u64 = null, machine_free: ?MachineFree = null, device_working_set: ?u64 = null, host_grant: bool = false };
 pub const memory_overrides_shared = @import("shared.zig").Shared(MemoryOverrides, "memory_overrides", .{}, @This());
 pub inline fn memoryOverrides() *MemoryOverrides {
     return memory_overrides_shared.get();
