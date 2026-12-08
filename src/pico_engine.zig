@@ -21,6 +21,9 @@
 //! MLX and Metal's own doing: the warm-up marker, the SSD prefix cache and the round-cost table stay off, and
 //! `model-settings.json` is not read (`embed_lib.mlx_serve_embedded`). It does set this MLX's buffer-pool cap and
 //! wired limit, as the server does (`configureProcess`, `mlx.applyWiredPolicy`).
+//!
+//! The engine plans memory as if the machine were its own. A host that runs other work on the GPU, such as its own
+//! MLX, opens the model with a memory limit (`pico_ms_open`), and the engine keeps to it: see `limitMemory`.
 
 const std = @import("std");
 const lib = @import("embed_lib.zig");
@@ -40,6 +43,7 @@ const configure = @import("engines/mlx/configure.zig");
 const admission = @import("engines/mlx/engine_admission.zig");
 const admit_mod = @import("engines/mlx/admission/admit.zig");
 const preflight = @import("engines/mlx/runtime/preflight.zig");
+const system = @import("sdk/util/system.zig");
 const publishHotCacheResidency = @import("engines/mlx/cache/budget.zig").publishHotCacheResidency;
 const Slot = @import("engines/mlx/slot.zig").Slot;
 const Scheduler = scheduler.Scheduler;
@@ -160,6 +164,8 @@ const Engine = struct {
     /// Close has drained: the reaper ends.
     stop: bool = false,
     reaper: ?std.Thread = null,
+    /// What the model's memory limit replaced, put back when it closes; null when it was opened without one.
+    replaced: ?Replaced = null,
 
     fn config(e: *const Engine) *ModelConfig {
         return e.entry.config.?;
@@ -428,6 +434,15 @@ export fn pico_ms_load_bytes(model_dir: ?[*:0]const u8) i64 {
     return onOwnStack(i64, loadBytesOf, .{dir}) orelse -1;
 }
 
+/// The smallest memory limit `pico_ms_open` opens the pack at `model_dir` with: its weights and the load's own room
+/// for warmup and a first KV cache (`preflight.loadRequirementBytes`), which the load checks against the limit.
+/// -1 when this library does not serve it.
+export fn pico_ms_min_memory_limit(model_dir: ?[*:0]const u8) i64 {
+    const bytes = pico_ms_load_bytes(model_dir);
+    if (bytes < 0) return -1;
+    return @intCast(preflight.loadRequirementBytes(@intCast(bytes)));
+}
+
 // ── open, close
 
 /// The engine's process-wide settings, as `main` sets them from its flags, once. Sleep is not held off while a
@@ -455,25 +470,61 @@ fn fail(err: ?[*]u8, err_len: i32, comptime fmt: []const u8, args: anytype) ?*an
     return null;
 }
 
-export fn pico_ms_open(model_dir: ?[*:0]const u8, err: ?[*]u8, err_len: i32) ?*anyopaque {
+/// Opens the model in `model_dir`, an absolute path. `memory_limit` is the most the model may hold, in bytes: its
+/// weights, every request's KV cache, the kept prompt prefixes and MLX's buffer pool. 0 or less plans against the
+/// whole machine, as the server does without `--gpu-ceiling-gib`. NULL on failure, with the reason in `err`.
+export fn pico_ms_open(model_dir: ?[*:0]const u8, memory_limit: i64, err: ?[*]u8, err_len: i32) ?*anyopaque {
     if (in_callback) return fail(err, err_len, "not inside a callback: call pico_ms_open after it returns", .{});
     lib.ensureInit();
     const dir = dirOf(model_dir) orelse return fail(err, err_len, "the model directory must be an absolute path", .{});
-    return onOwnStack(?*anyopaque, openHandle, .{ dir, err, err_len }) orelse fail(err, err_len, "no thread to load the model on", .{});
+    return onOwnStack(?*anyopaque, openHandle, .{ dir, memory_limit, err, err_len }) orelse fail(err, err_len, "no thread to load the model on", .{});
 }
 
-fn openHandle(dir: []const u8, err: ?[*]u8, err_len: i32) ?*anyopaque {
+fn openHandle(dir: []const u8, memory_limit: i64, err: ?[*]u8, err_len: i32) ?*anyopaque {
     open_mutex.lock();
     defer open_mutex.unlock();
     if (open_engine != null) return fail(err, err_len, "a model is already open: this library serves one at a time", .{});
     configureProcess();
+    const replaced = limitMemory(memory_limit);
     const e = open(dir) catch |x| {
+        restoreMemory(replaced);
         var mlx_buf: [512]u8 = undefined;
         const why = mlx.takeError(&mlx_buf) orelse "";
         return fail(err, err_len, "{s}{s}{s}", .{ @errorName(x), if (why.len > 0) ": " else "", why });
     };
+    e.replaced = replaced;
     open_engine = e;
     return e;
+}
+
+/// What a memory limit replaced: the ceiling the engine's plans read, whether it was a host's grant, and MLX's own
+/// memory limit.
+const Replaced = struct { ceiling: ?u64, host_grant: bool, mlx_limit: usize };
+
+/// Holds the model about to open to `bytes`, before it loads. Every plan the engine makes reads one ceiling, the one
+/// the server's `--gpu-ceiling-gib` sets (`system.deviceWorkingSet`): the context the model is served with, each
+/// request's admission, the wired limit and the kept prefixes. The limit is the host's grant, and the host keeps the
+/// system's headroom, so the context is planned to the whole limit with no OS reserve of the engine's own
+/// (`memory_ceiling.contextCeiling`). Each request's admission still checks the RAM free at that moment less the
+/// reserve, since the host's accounting can't hold memory against other apps. MLX's buffer pool is capped on its own
+/// (`configureProcess`) and would sit on top of the limit; MLX's memory limit makes the pool give buffers back before
+/// the pool and the live buffers together pass it. Null, changing nothing, when `bytes` is 0 or less.
+fn limitMemory(bytes: i64) ?Replaced {
+    if (bytes <= 0) return null;
+    const limits = system.memoryOverrides();
+    var replaced: Replaced = .{ .ceiling = limits.static_ceiling, .host_grant = limits.host_grant, .mlx_limit = 0 };
+    limits.static_ceiling = @intCast(bytes);
+    limits.host_grant = true;
+    _ = mlx.mlx_set_memory_limit(&replaced.mlx_limit, @intCast(bytes));
+    return replaced;
+}
+
+fn restoreMemory(replaced: ?Replaced) void {
+    const r = replaced orelse return;
+    system.memoryOverrides().static_ceiling = r.ceiling;
+    system.memoryOverrides().host_grant = r.host_grant;
+    var limit: usize = 0;
+    _ = mlx.mlx_set_memory_limit(&limit, r.mlx_limit);
 }
 
 fn open(dir: []const u8) !*Engine {
@@ -626,12 +677,14 @@ fn closeHandle(e: *Engine) void {
     e.live.deinit(gpa);
     e.done.deinit(gpa);
     gpa.free(e.model_dir);
+    const replaced = e.replaced;
     gpa.destroy(e);
     open_engine = null;
     // The model's buffers are in MLX's pool now: give them back, and wire nothing.
     _ = mlx.mlx_clear_cache();
     var prev: usize = 0;
     _ = mlx.mlx_set_wired_limit(&prev, 0);
+    restoreMemory(replaced);
 }
 
 // ── tokens
@@ -772,23 +825,26 @@ export fn pico_ms_trim(h: ?*anyopaque, want_bytes: i64) i64 {
 
 const testing = std.testing;
 const env = @import("env.zig");
+const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 
 fn ignoreEvent(_: ?*anyopaque, _: ?[*]const i32, _: i32, _: i32, _: ?*const [6]i64) callconv(.c) void {}
 
 test "pico_ms: calls without a model or a handle refuse, and say so" {
-    try testing.expectEqual(@as(i32, 2), lib.pico_ms_abi_version());
+    try testing.expectEqual(@as(i32, 3), lib.pico_ms_abi_version());
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve(null));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("relative/dir"));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("/"));
     try testing.expectEqual(@as(i64, -1), pico_ms_load_bytes("/"));
+    try testing.expectEqual(@as(i64, -1), pico_ms_min_memory_limit("/"));
+    try testing.expectEqual(@as(i64, -1), pico_ms_min_memory_limit(null));
     var err: [128]u8 = @splat(0xaa);
-    try testing.expect(pico_ms_open("relative/dir", &err, err.len) == null);
+    try testing.expect(pico_ms_open("relative/dir", 0, &err, err.len) == null);
     try testing.expectEqualStrings("the model directory must be an absolute path", std.mem.sliceTo(&err, 0));
-    try testing.expect(pico_ms_open("/", &err, err.len) == null);
+    try testing.expect(pico_ms_open("/", 0, &err, err.len) == null);
     try testing.expect(std.mem.sliceTo(&err, 0).len > 0);
     // A message that does not fit is cut, and still ends in NUL.
     var small: [4]u8 = @splat(0xaa);
-    try testing.expect(pico_ms_open("relative", &small, small.len) == null);
+    try testing.expect(pico_ms_open("relative", 0, &small, small.len) == null);
     try testing.expectEqualStrings("the", std.mem.sliceTo(&small, 0));
     pico_ms_close(null);
     pico_ms_cancel(null, 1);
@@ -799,6 +855,38 @@ test "pico_ms: calls without a model or a handle refuse, and say so" {
     var mem: [3]i64 = undefined;
     try testing.expectEqual(@as(i32, -1), pico_ms_model_memory(null, &mem));
     try testing.expectEqual(@as(i64, 0), pico_ms_trim(null, 1));
+}
+
+/// The ceiling the engine's plans read, whether it is a host's grant, and MLX's memory limit: what `limitMemory`
+/// changes.
+fn memoryLimits() struct { ceiling: ?u64, host_grant: bool, mlx_limit: usize } {
+    var mlx_limit: usize = 0;
+    _ = mlx.mlx_get_memory_limit(&mlx_limit);
+    const overrides = system.memoryOverrides();
+    return .{ .ceiling = overrides.static_ceiling, .host_grant = overrides.host_grant, .mlx_limit = mlx_limit };
+}
+
+test "pico_ms: a host's limit plans the context to all of it; a forced ceiling keeps the OS reserve" {
+    const GiB: u64 = 1 << 30;
+    const overrides = system.memoryOverrides();
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    system.osReserveOverride().* = 8 * GiB;
+    defer system.osReserveOverride().* = null;
+    overrides.* = .{ .device_working_set = 112 * GiB, .static_ceiling = 40 * GiB };
+    try testing.expectEqual(32 * GiB, memory_ceiling.contextCeiling());
+    overrides.static_ceiling = null;
+    const replaced = limitMemory(40 * GiB);
+    defer restoreMemory(replaced);
+    try testing.expectEqual(40 * GiB, memory_ceiling.contextCeiling());
+}
+
+test "pico_ms: an open that fails puts the memory limits back" {
+    const before = memoryLimits();
+    var err: [128]u8 = @splat(0);
+    // "/" is an absolute path, so the limit is set before the load finds no model there.
+    try testing.expect(pico_ms_open("/", 1 << 30, &err, err.len) == null);
+    try testing.expectEqual(before, memoryLimits());
 }
 
 /// An engine with no model behind it: no scheduler, no reaper, for the request bookkeeping alone.
@@ -1057,7 +1145,7 @@ const Reentry = struct {
             .submit_open => {
                 const prompt = [_]i32{ 1, 2, 3 };
                 p.submitted = pico_ms_submit(p.e, 99, &prompt, prompt.len, 4, 0, 0, ignoreEvent, null);
-                p.opened = pico_ms_open("/nonexistent/pico-ms", &p.err, p.err.len);
+                p.opened = pico_ms_open("/nonexistent/pico-ms", 0, &p.err, p.err.len);
             },
         }
         p.returned = true;
@@ -1141,10 +1229,10 @@ const Seen = struct {
     }
 };
 
-fn openTestModel() !?*anyopaque {
+fn openTestModel(memory_limit: i64) !?*anyopaque {
     const dir = env.get(.PICO_MS_TEST_MODEL) orelse return null;
     var err: [256]u8 = @splat(0);
-    const h = pico_ms_open(dir, &err, err.len) orelse {
+    const h = pico_ms_open(dir, memory_limit, &err, err.len) orelse {
         std.debug.print("pico_ms_open({s}): {s}\n", .{ dir, std.mem.sliceTo(&err, 0) });
         return error.OpenFailed;
     };
@@ -1157,7 +1245,7 @@ fn promptOf(h: *anyopaque, text: []const u8, out: []i32) []const i32 {
 }
 
 test "pico_ms: with a model: refusals get no callback; generation, a live id, cancel and close behave" {
-    const h = try openTestModel() orelse return error.SkipZigTest;
+    const h = try openTestModel(0) orelse return error.SkipZigTest;
     const e: *Engine = @ptrCast(@alignCast(h));
     var buf: [64]i32 = undefined;
     const prompt = promptOf(h, "The capital of France is", &buf);
@@ -1203,7 +1291,7 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
 }
 
 test "pico_ms: with a model: racing submitters each get exactly one final callback per accepted request" {
-    const h = try openTestModel() orelse return error.SkipZigTest;
+    const h = try openTestModel(0) orelse return error.SkipZigTest;
     defer pico_ms_close(h);
     var buf: [64]i32 = undefined;
     const prompt = promptOf(h, "The capital of France is", &buf);
@@ -1238,4 +1326,55 @@ test "pico_ms: with a model: racing submitters each get exactly one final callba
         try testing.expectEqual(seen.tokens.load(.acquire), seen.usage[2]);
     };
     try testing.expect(accepted > 0);
+}
+
+test "pico_ms: with a model: a memory limit holds its context, MLX's pool and wired memory, until close" {
+    const dir = env.get(.PICO_MS_TEST_MODEL) orelse return error.SkipZigTest;
+    const before = memoryLimits();
+    const unlimited_context = blk: {
+        const h = try openTestModel(0) orelse unreachable;
+        defer pico_ms_close(h);
+        break :blk @as(*Engine, @ptrCast(@alignCast(h))).context;
+    };
+    try testing.expectEqual(before, memoryLimits());
+
+    // The weights, the load's own room for warmup and a first KV cache (`preflight.loadRequirementBytes`: an eighth of
+    // the weights plus 1 GiB), and the rest for requests. The engine keeps no OS reserve inside a host's limit. A Mac
+    // whose GPU holds less than that plans as before.
+    const limit = pico_ms_load_bytes(dir) + (4 << 30);
+    if (limit >= @as(i64, @intCast(mlx.maxRecommendedWorkingSet()))) return error.SkipZigTest;
+    const h = try openTestModel(limit) orelse unreachable;
+    const e: *Engine = @ptrCast(@alignCast(h));
+    try testing.expect(e.context > 0);
+    try testing.expect(e.context < unlimited_context);
+    try testing.expectEqual(@as(?u64, @as(u64, @intCast(limit))), memoryLimits().ceiling);
+    try testing.expect(memoryLimits().host_grant);
+    try testing.expectEqual(@as(usize, @intCast(limit)), memoryLimits().mlx_limit);
+    try testing.expect(mlx.wired_limit_shared.get().load(.acquire) <= limit);
+
+    // It still generates, inside the limit.
+    var buf: [64]i32 = undefined;
+    const prompt = promptOf(h, "The capital of France is", &buf);
+    var a: Seen = .{};
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 4, 0, 0, Seen.cb, &a));
+    try a.wait(.final);
+    try testing.expectEqual(@as(i64, 4), a.usage[2]);
+    var mem: [3]i64 = undefined;
+    try testing.expectEqual(@as(i32, 0), pico_ms_model_memory(h, &mem));
+    try testing.expect(mem[0] + mem[1] <= limit);
+
+    pico_ms_close(h);
+    try testing.expectEqual(before, memoryLimits());
+
+    // Weights that do not fit the limit are not loaded, and the limits go back.
+    var err: [256]u8 = @splat(0);
+    try testing.expect(pico_ms_open(dir, @divTrunc(pico_ms_load_bytes(dir), 2), &err, err.len) == null);
+    try testing.expect(std.mem.sliceTo(&err, 0).len > 0);
+    try testing.expectEqual(before, memoryLimits());
+
+    // Nor are weights that fit without the load's own room: the smallest limit is the weights and that room.
+    const minimum = pico_ms_min_memory_limit(dir);
+    try testing.expectEqual(@as(i64, @intCast(preflight.loadRequirementBytes(@intCast(pico_ms_load_bytes(dir))))), minimum);
+    try testing.expect(pico_ms_open(dir, minimum - 1, &err, err.len) == null);
+    try testing.expectEqual(before, memoryLimits());
 }
