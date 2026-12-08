@@ -52,6 +52,17 @@ pub const SamplingParams = struct {
     /// Absolute position of generated token 0 (the prompt length): a keyed
     /// draw's position is `position_base + draw`.
     position_base: u64 = 0,
+    /// Sample as mlx-lm does (`mlx_lm.sample_utils`, mlx-swift-lm's `TopPSampler` and `PenaltyProcessor`), for a host
+    /// that runs both: each penalty reads the latest `*_window` tokens of the prompt and the reply, in the order
+    /// repetition, presence, frequency; then top-p, min-p and top-k filter the log-softmax, and the temperature comes
+    /// last (`filters.applyMlxLmFilters`). Off: the server's order, the temperature first, and penalties over the
+    /// whole reply alone. The lazy samplers read it, the ones a request without logprobs takes, and it keeps a
+    /// request off keyed draws.
+    mlx_lm: bool = false,
+    /// Under `mlx_lm`: how many of the latest tokens each penalty reads. 0 turns that penalty off, as in mlx-lm.
+    repetition_window: u32 = 0,
+    presence_window: u32 = 0,
+    frequency_window: u32 = 0,
 
     /// Penalties read the realized history, so they keep a request off the
     /// pipelined fast path, spec verify and batched decode.

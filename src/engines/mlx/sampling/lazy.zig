@@ -7,6 +7,7 @@ const scheduler_mod = @import("../scheduler.zig");
 const testing = std.testing;
 const SamplingParams = @import("params.zig").SamplingParams;
 const applyMinP = @import("filters.zig").applyMinP;
+const applyMlxLmFilters = @import("filters.zig").applyMlxLmFilters;
 const applySuppressMask = @import("params.zig").applySuppressMask;
 const buildSuppressMask = @import("params.zig").buildSuppressMask;
 const evalLazyToken = @import("params.zig").evalLazyToken;
@@ -97,8 +98,19 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         return keyed_sample.sample(current, p, &pos, s) catch mlx.mlx_array_new();
     }
 
+    if (sampling.mlx_lm) {
+        var next = mlx.mlx_array_new();
+        if (applyMlxLmFilters(&next, current, sampling, s)) |_| {
+            _ = mlx.mlx_array_free(current);
+            current = next;
+        } else |err| {
+            _ = mlx.mlx_array_free(next);
+            log.warn("[sampling] mlx-lm filters failed ({s}); this draw is unfiltered\n", .{@errorName(err)});
+        }
+    }
+
     // Scale by 1/temperature
-    if (sampling.temperature != 1.0) {
+    if (!sampling.mlx_lm and sampling.temperature != 1.0) {
         const temp_arr = mlx.mlx_array_new_float(sampling.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
@@ -108,13 +120,13 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     }
 
     // Apply top-k and top-p in one pass (lazy)
-    if (sampling.top_k > 0 or sampling.top_p < 1.0) {
+    if (!sampling.mlx_lm and (sampling.top_k > 0 or sampling.top_p < 1.0)) {
         var next = mlx.mlx_array_new();
         filterTopKTopP(&next, current, sampling.top_p, sampling.top_k, s) catch {};
         _ = mlx.mlx_array_free(current);
         current = next;
     }
-    if ((sampling.min_p orelse 0) > 0) {
+    if (!sampling.mlx_lm and (sampling.min_p orelse 0) > 0) {
         var next = mlx.mlx_array_new();
         if (applyMinP(&next, current, sampling.min_p.?, s)) |_| {
             _ = mlx.mlx_array_free(current);
@@ -165,7 +177,7 @@ pub fn sampleRows(out: []i32, row_logits: []const mlx.mlx_array, params: []Sampl
 pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     const p0 = params[0];
     for (params[1..]) |p| {
-        if (p.temperature != p0.temperature or p.top_k != p0.top_k or p.top_p != p0.top_p or (p.min_p orelse 0) != (p0.min_p orelse 0)) return false;
+        if (p.temperature != p0.temperature or p.top_k != p0.top_k or p.top_p != p0.top_p or (p.min_p orelse 0) != (p0.min_p orelse 0) or p.mlx_lm != p0.mlx_lm) return false;
         const m0 = p0.suppress_mask;
         const m1 = p.suppress_mask;
         if (m0 == null and m1 == null) continue;
@@ -288,7 +300,14 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         return result;
     }
 
-    if (p0.temperature != 1.0) {
+    if (p0.mlx_lm) {
+        var next = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(next);
+        try applyMlxLmFilters(&next, current, p0, s);
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+    if (!p0.mlx_lm and p0.temperature != 1.0) {
         const temp_arr = mlx.mlx_array_new_float(p0.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
@@ -299,7 +318,7 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         _ = mlx.mlx_array_free(current);
         current = next;
     }
-    if (p0.top_k > 0 or p0.top_p < 1.0) {
+    if (!p0.mlx_lm and (p0.top_k > 0 or p0.top_p < 1.0)) {
         var next = mlx.mlx_array_new();
         filterTopKTopP(&next, current, p0.top_p, p0.top_k, s) catch {
             _ = mlx.mlx_array_free(next);
@@ -309,7 +328,7 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         if (current.ctx != null) _ = mlx.mlx_array_free(current);
         current = next;
     }
-    if ((p0.min_p orelse 0) > 0) {
+    if (!p0.mlx_lm and (p0.min_p orelse 0) > 0) {
         var next = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(next);
         try applyMinP(&next, current, p0.min_p.?, s);

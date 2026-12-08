@@ -54,6 +54,7 @@ const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
 const resolveMtpDepthCapForProfile = @import("../spec/mtp/ev_plan.zig").resolveMtpDepthCapForProfile;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
+const samplePenalized = @import("pipeline.zig").samplePenalized;
 const shouldCheckpointSsmPrefill = @import("prefill_chunk.zig").shouldCheckpointSsmPrefill;
 const ssmCapturePos = @import("prefill_chunk.zig").ssmCapturePos;
 const ssmSnapshotBackoff = @import("prefill_chunk.zig").ssmSnapshotBackoff;
@@ -92,7 +93,7 @@ pub fn initWithOptions(
         xfm.suppress_mask;
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
     // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
-    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
+    sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable() and !sampling.mlx_lm; // the keyed sampler is a Metal kernel, with the server's filter order
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
     // unseeded sampled request gets its own random seed.
@@ -1016,7 +1017,7 @@ pub fn initWithOptions(
     // pre-forward path below would over-advance the cache and corrupt
     // every verify forward.
     if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active) {
-        const sample_lazy = sampleTokenLazy(logits, sampling, s);
+        const sample_lazy = samplePenalized(logits, prompt_owned, &.{}, sampling, s);
         _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
         var first_val: i32 = 0;
@@ -1143,7 +1144,7 @@ pub fn initWithOptions(
         return gen;
     }
     if (options.skip_lazy_preforward) {
-        const sample_lazy = sampleTokenLazy(logits, sampling, s);
+        const sample_lazy = samplePenalized(logits, prompt_owned, &.{}, sampling, s);
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
         var first_val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
@@ -1187,7 +1188,7 @@ pub fn initWithOptions(
     }
 
     // Regular path: sample first token lazily, then build the next forward pass
-    const lazy_token = sampleTokenLazy(logits, sampling, s);
+    const lazy_token = samplePenalized(logits, prompt_owned, &.{}, sampling, s);
 
     const next_logits = try lazyForward(xfm, &ctx, lazy_token);
 
