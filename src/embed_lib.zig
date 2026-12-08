@@ -65,7 +65,8 @@ pub fn ensureInit() void {
     initialized.store(true, .release);
 }
 
-/// Raised when an entry point changes its arguments, which keep their names. 3: `pico_ms_open` takes a memory limit.
+/// Raised when an entry point changes its arguments, which keep their names. 3: `pico_ms_open` takes a memory limit,
+/// and `pico_ms_min_memory_limit` says the smallest it opens with.
 pub export fn pico_ms_abi_version() i32 {
     return 3;
 }

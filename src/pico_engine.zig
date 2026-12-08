@@ -434,6 +434,15 @@ export fn pico_ms_load_bytes(model_dir: ?[*:0]const u8) i64 {
     return onOwnStack(i64, loadBytesOf, .{dir}) orelse -1;
 }
 
+/// The smallest memory limit `pico_ms_open` opens the pack at `model_dir` with: its weights and the load's own room
+/// for warmup and a first KV cache (`preflight.loadRequirementBytes`), which the load checks against the limit.
+/// -1 when this library does not serve it.
+export fn pico_ms_min_memory_limit(model_dir: ?[*:0]const u8) i64 {
+    const bytes = pico_ms_load_bytes(model_dir);
+    if (bytes < 0) return -1;
+    return @intCast(preflight.loadRequirementBytes(@intCast(bytes)));
+}
+
 // ── open, close
 
 /// The engine's process-wide settings, as `main` sets them from its flags, once. Sleep is not held off while a
@@ -826,6 +835,8 @@ test "pico_ms: calls without a model or a handle refuse, and say so" {
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("relative/dir"));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("/"));
     try testing.expectEqual(@as(i64, -1), pico_ms_load_bytes("/"));
+    try testing.expectEqual(@as(i64, -1), pico_ms_min_memory_limit("/"));
+    try testing.expectEqual(@as(i64, -1), pico_ms_min_memory_limit(null));
     var err: [128]u8 = @splat(0xaa);
     try testing.expect(pico_ms_open("relative/dir", 0, &err, err.len) == null);
     try testing.expectEqualStrings("the model directory must be an absolute path", std.mem.sliceTo(&err, 0));
@@ -1359,5 +1370,11 @@ test "pico_ms: with a model: a memory limit holds its context, MLX's pool and wi
     var err: [256]u8 = @splat(0);
     try testing.expect(pico_ms_open(dir, @divTrunc(pico_ms_load_bytes(dir), 2), &err, err.len) == null);
     try testing.expect(std.mem.sliceTo(&err, 0).len > 0);
+    try testing.expectEqual(before, memoryLimits());
+
+    // Nor are weights that fit without the load's own room: the smallest limit is the weights and that room.
+    const minimum = pico_ms_min_memory_limit(dir);
+    try testing.expectEqual(@as(i64, @intCast(preflight.loadRequirementBytes(@intCast(pico_ms_load_bytes(dir))))), minimum);
+    try testing.expect(pico_ms_open(dir, minimum - 1, &err, err.len) == null);
     try testing.expectEqual(before, memoryLimits());
 }
