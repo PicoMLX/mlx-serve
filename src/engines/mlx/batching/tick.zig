@@ -251,7 +251,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, "stop");
             continue;
         }
-        if (gen.next_token_id == 0) {
+        if (gen.next_token_id == 0 and gen.stop_on_padding) {
             gen.consecutive_pad += 1;
             if (gen.consecutive_pad >= 3) {
                 finishSlot(sch, slot, "stop");

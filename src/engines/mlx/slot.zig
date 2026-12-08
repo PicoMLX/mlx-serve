@@ -109,6 +109,8 @@ pub const Slot = struct {
     eos_token_ids: []u32,
     max_tokens: u32,
     timeout_ns: u64,
+    stop_on_padding: bool,
+    stop_on_repetition: bool,
     has_tools: bool,
     enable_thinking: bool,
     enable_pld: bool,
@@ -333,6 +335,8 @@ pub const Slot = struct {
             .eos_token_ids = eos_owned,
             .max_tokens = params.max_tokens,
             .timeout_ns = params.timeout_ns,
+            .stop_on_padding = params.stop_on_padding,
+            .stop_on_repetition = params.stop_on_repetition,
             .has_tools = params.has_tools,
             .enable_thinking = params.enable_thinking,
             // A spoken reply forwards one row a slot: no speculative round.

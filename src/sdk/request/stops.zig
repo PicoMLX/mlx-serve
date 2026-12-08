@@ -7,15 +7,17 @@ pub fn isEosId(id: u32, eos: []const u32) bool {
     return false;
 }
 
-/// Token-only stop conditions of `checkStop`; `consecutive_pad` is carried state reset by any real token.
-pub fn tokenStops(next_token_id: u32, eos_token_ids: []const u32, consecutive_pad: *u32) bool {
+/// Token-only stop conditions of `checkStop`; `consecutive_pad` is carried state reset by any real token, null when
+/// token 0s don't end the reply (`SubmitParams.stop_on_padding`).
+pub fn tokenStops(next_token_id: u32, eos_token_ids: []const u32, consecutive_pad: ?*u32) bool {
     if (isEosId(next_token_id, eos_token_ids)) return true;
+    const pad = consecutive_pad orelse return false;
     if (next_token_id != 0) {
-        consecutive_pad.* = 0;
+        pad.* = 0;
         return false;
     }
-    consecutive_pad.* += 1;
-    return consecutive_pad.* >= 3;
+    pad.* += 1;
+    return pad.* >= 3;
 }
 
 /// Stall clock for the request timeout: the deadline measures time since the
@@ -44,6 +46,16 @@ pub const StallClock = struct {
 
 // ── tests ──
 
+
+test "tokenStops: three token 0s end a reply, unless the request turns that off" {
+    const eos = [_]u32{7};
+    var pad: u32 = 0;
+    try std.testing.expect(!tokenStops(0, &eos, &pad));
+    try std.testing.expect(!tokenStops(0, &eos, &pad));
+    try std.testing.expect(tokenStops(0, &eos, &pad));
+    for (0..8) |_| try std.testing.expect(!tokenStops(0, &eos, null));
+    try std.testing.expect(tokenStops(7, &eos, null));
+}
 
 test "StallClock: progress resets the deadline, silence expires it, 0 disables" {
     var clock = StallClock{};

@@ -765,8 +765,19 @@ export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32,
         e.untrack(r);
         return 1;
     }
+    const slot = scheduler.submitNow(e.sch, submission(e, r, ids, budget, temperature, top_p)) catch {
+        // Refused: no event of it was passed on (the refused slot's own came on this thread), and none follows.
+        e.untrack(r);
+        return 1;
+    };
+    e.publish(r, slot);
+    return 0;
+}
+
+/// What the scheduler is asked for one request.
+fn submission(e: *Engine, r: *Request, ids: []const u32, budget: u32, temperature: f32, top_p: f32) scheduler.SubmitParams {
     const greedy = !(temperature > 0);
-    const slot = scheduler.submitNow(e.sch, .{
+    return .{
         .model = e.entry,
         .prompt_ids = ids,
         .sink = .{ .ctx = r, .event = onEvent },
@@ -776,13 +787,10 @@ export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32,
         },
         .eos_token_ids = r.end_ids,
         .max_tokens = budget,
-    }) catch {
-        // Refused: no event of it was passed on (the refused slot's own came on this thread), and none follows.
-        e.untrack(r);
-        return 1;
+        // The host's stop set and max_tokens are the only ends of a reply, as on the host's own engine.
+        .stop_on_padding = false,
+        .stop_on_repetition = false,
     };
-    e.publish(r, slot);
-    return 0;
 }
 
 /// Caller holds `mu`, so the request is live and its slot (when the scheduler has one) is not yet handed back. The
@@ -933,6 +941,22 @@ fn finishBeforePublish(alloc: std.mem.Allocator) !void {
     try testing.expect(r2.cancel_wanted);
     e.untrack(r2);
     try testing.expectEqual(@as(usize, 0), e.live.items.len);
+}
+
+test "pico_ms: a request ends only on its stop set or at its limit: the scheduler's own stops are off" {
+    var e = ledgerEngine(testing.allocator);
+    const ends = [_]u32{ 7, 9 };
+    const r = try e.newRequest(1, &ends, ignoreEvent, null);
+    defer destroy(r);
+    const prompt = [_]u32{ 1, 2, 3 };
+    const p = submission(&e, r, &prompt, 64, 0, 0);
+    try testing.expectEqualSlices(u32, &ends, p.eos_token_ids);
+    try testing.expectEqual(@as(u32, 64), p.max_tokens);
+    try testing.expect(!p.stop_on_padding);
+    try testing.expect(!p.stop_on_repetition);
+    // The server's own requests keep both.
+    const server: scheduler.SubmitParams = .{ .model = undefined, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &ends, .max_tokens = 64 };
+    try testing.expect(server.stop_on_padding and server.stop_on_repetition);
 }
 
 test "pico_ms: a request that finishes before its submitter publishes is never taken for the next one" {
