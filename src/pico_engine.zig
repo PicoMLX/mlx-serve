@@ -788,7 +788,8 @@ const SamplingParams = @FieldType(scheduler.SubmitParams, "sampling");
 /// outside its range: `top_p` outside (0, 1], a `top_k` of 0 or less, a `min_p` outside (0, 1], a
 /// `repetition_penalty` of 0 or less, and a penalty that isn't finite. Each penalty reads the latest tokens of the
 /// prompt and the reply, as many as its window, and is off with a window of 0 or less. `seed` points at the seed of a
-/// sample that repeats, or is null.
+/// sample that repeats, or is null. The flag holds for every draw because the library asks for no logprobs: a
+/// request that did would take the sync sampler, which samples in the server's order.
 fn samplingOf(temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, repetition_window: i32, presence_penalty: f32, presence_window: i32, frequency_penalty: f32, frequency_window: i32, seed: ?*const u64) SamplingParams {
     const greedy = !(temperature > 0);
     return .{
