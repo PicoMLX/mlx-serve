@@ -77,6 +77,116 @@ export fn pico_ms_build_info_v1() ?[*:0]const u8 {
     return if (comptime @import("pico_build_info").json) |json| std.fmt.comptimePrint("{s}", .{json}) else null;
 }
 
+/// Static UTF-8 JSON naming what this library runs, read without loading anything: `architectures`, the config.json
+/// `model_type`s the MLX engine serves through a model plugin that runs text, and `weightFormats`, the quantization
+/// modes its loader reads and `unquantized`. A type is one this library may run: its pack is the test
+/// (`pico_ms_can_serve`), since a plugin can decline a pack of its type, and a pack of a text type can still parse as
+/// an embedder or a drafter.
+pub export fn pico_ms_model_support_v1() [*:0]const u8 {
+    return model_support_json;
+}
+
+/// Model plugins whose every pack parses as an encoder (`caps.embed`), which `pico_engine.servesText` refuses.
+const encoder_plugins = [_][]const u8{ "bert", "embedding_gemma", "embedding_gemma2" };
+
+const model_support_json = json: {
+    @setEvalBranchQuota(1_000_000);
+    var architectures: []const u8 = "";
+    for (@import("engines/mlx/plugin/served.zig").types) |model_type| {
+        if (!claimedForText(model_type)) continue;
+        architectures = architectures ++ (if (architectures.len == 0) "" else ",") ++ "\"" ++ model_type ++ "\"";
+    }
+    var formats: []const u8 = "";
+    for (@import("host/registry/discovery.zig").supported_quant_modes) |mode| formats = formats ++ "\"" ++ mode ++ "\",";
+    break :json std.fmt.comptimePrint(
+        "{{\"architectures\":[{s}],\"weightFormats\":[{s}\"unquantized\"]}}",
+        .{ architectures, formats },
+    );
+};
+
+/// Whether a model plugin other than an encoder claims `model_type`.
+fn claimedForText(comptime model_type: []const u8) bool {
+    for (@import("plugins/registry.zig").entries) |entry| {
+        if (entry.plugin.kind != .model or isNamed(&encoder_plugins, entry.plugin.name)) continue;
+        if (isNamed(entry.plugin.claims, model_type)) return true;
+    }
+    return false;
+}
+
+fn isNamed(names: []const []const u8, name: []const u8) bool {
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+const ModelSupport = struct { architectures: []const []const u8, weightFormats: []const []const u8 };
+
+test "pico_ms: the model support names the served text types and the loader's formats, as JSON" {
+    const parsed = try std.json.parseFromSlice(ModelSupport, std.testing.allocator, std.mem.span(pico_ms_model_support_v1()), .{});
+    defer parsed.deinit();
+    for ([_][]const u8{ "qwen3_5_moe", "inkling2_loop", "llama", "gemma4", "gemma3_text" }) |model_type|
+        try std.testing.expect(isNamed(parsed.value.architectures, model_type));
+    // Encoders, and a type a plugin claims that the MLX engine doesn't serve.
+    for ([_][]const u8{ "bert", "embedding_gemma2", "qwen3_forced_aligner" }) |model_type|
+        try std.testing.expect(!isNamed(parsed.value.architectures, model_type));
+    const formats = [_][]const u8{ "affine", "nvfp4", "mxfp4", "mxfp8", "unquantized" };
+    try std.testing.expectEqual(formats.len, parsed.value.weightFormats.len);
+    for (formats, parsed.value.weightFormats) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+// Every real checkpoint config the fixtures carry, bound as `pico_ms_can_serve` binds a pack and put to its test
+// (`servesText`): a pack it runs as text has its type listed, a type listed runs as text from some pack its plugin
+// takes, and an encoder plugin named above parses its packs as encoders.
+test "pico_ms: the model support lists what the library runs as text, by its own test" {
+    const plugin_config = @import("engines/mlx/plugin/config.zig");
+    const model_mod = @import("sdk/config/model.zig");
+    const sdk_plugin = @import("sdk/plugin.zig");
+    const servesText = @import("pico_engine.zig").servesText;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSlice(ModelSupport, std.testing.allocator, std.mem.span(pico_ms_model_support_v1()), .{});
+    defer parsed.deinit();
+    const listed = parsed.value.architectures;
+
+    var bound_types: std.ArrayList([]const u8) = .empty;
+    var text_types: std.ArrayList([]const u8) = .empty;
+    var failed = false;
+    for (@import("plugins/registry.zig").model_configs) |fixture| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = fixture.bytes });
+        var buf: [512]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        const model_type = sdk_plugin.modelTypeOf(arena, fixture.bytes) catch continue;
+        const binding = switch (plugin_config.resolve(io, std.heap.page_allocator, dir, fixture.bytes, null) catch continue) {
+            .bound => |b| b,
+            .declined => continue,
+        };
+        defer binding.destroy(std.heap.page_allocator);
+        try bound_types.append(arena, model_type);
+        const config: model_mod.ModelConfig = .{ .plugin = binding, .model_type = model_type };
+        if (servesText(&config)) {
+            try text_types.append(arena, model_type);
+            if (!isNamed(listed, model_type)) {
+                std.debug.print("{s}: runs as text, but {s} is not listed\n", .{ fixture.name, model_type });
+                failed = true;
+            }
+        } else if (isNamed(&encoder_plugins, binding.table.name.slice()) and !binding.parsed.caps.embed) {
+            std.debug.print("{s}: {s} is named an encoder plugin, but parses it as no encoder\n", .{ fixture.name, binding.table.name.slice() });
+            failed = true;
+        }
+    }
+    for (bound_types.items) |model_type| {
+        if (isNamed(listed, model_type) and !isNamed(text_types.items, model_type)) {
+            std.debug.print("{s} is listed, but no pack of it its plugin takes runs as text\n", .{model_type});
+            failed = true;
+        }
+    }
+    try std.testing.expect(text_types.items.len > 0);
+    try std.testing.expect(!failed);
+}
+
 /// The version of the MLX inside this library; static storage.
 export fn pico_ms_mlx_version() [*:0]const u8 {
     ensureInit();

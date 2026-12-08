@@ -398,12 +398,18 @@ fn hasFile(io: std.Io, dir: []const u8, name: []const u8) bool {
 fn servedConfig(io: std.Io, dir: []const u8) !ModelConfig {
     var config = try model_mod.parseConfig(io, gpa, dir);
     errdefer config.deinit(gpa);
-    // Only a plugin of the tree serves a pack (`load.zig`); a media pack is no text model.
-    const binding = config.plugin orelse return error.UnsupportedModel;
-    if (binding.outside or gen_mod.modalityFromType(config.model_type) != null) return error.UnsupportedModel;
-    if (binding.parsed.caps.embed or binding.parsed.caps.companion or binding.parsed.caps.drafter) return error.UnsupportedModel;
+    if (!servesText(&config)) return error.UnsupportedModel;
     if (!hasFile(io, dir, "tokenizer.json") and !hasFile(io, dir, "vocab.json")) return error.TokenizerMissing;
     return config;
+}
+
+/// Whether this library runs `config` as a text model: only a plugin of the tree serves a pack (`load.zig`), a media
+/// pack is no text model, and nor is a pack that parses as an embedder, a companion or a drafter. `pico_ms_can_serve`
+/// goes by it, and the model-support export (`embed_lib.zig`) is tested against it.
+pub fn servesText(config: *const ModelConfig) bool {
+    const binding = config.plugin orelse return false;
+    if (binding.outside or gen_mod.modalityFromType(config.model_type) != null) return false;
+    return !(binding.parsed.caps.embed or binding.parsed.caps.companion or binding.parsed.caps.drafter);
 }
 
 /// tokenizer_config.json's `eos_token`, the token a chat turn ends on, in `gpa`; null when the file names none.

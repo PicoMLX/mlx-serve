@@ -59,7 +59,7 @@ fn isSupportedModelType(model_type: []const u8) bool {
 /// Quantization modes the MLX loader supports. Must stay in sync with
 /// `model.zig:QuantMode` (discovery deliberately avoids importing model.zig,
 /// which would drag the mlx FFI into this filesystem-only module).
-const supported_quant_modes = [_][]const u8{ "affine", "nvfp4", "mxfp4", "mxfp8" };
+pub const supported_quant_modes = [_][]const u8{ "affine", "nvfp4", "mxfp4", "mxfp8" };
 
 fn isSupportedQuantMode(mode: []const u8) bool {
     for (supported_quant_modes) |m| {
