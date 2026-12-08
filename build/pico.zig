@@ -73,6 +73,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "slow_tests", false);
 
     const embedded: libs.Embedded = .init(b, target, optimize);
+    const c_modules: libs.CModules = .init(b, target, optimize);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/embed_lib.zig"),
         .target = target,
@@ -84,9 +85,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
             .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
             .{ .name = "agent_skills", .module = embedded.agent_skills },
-            .{ .name = "jinja_c", .module = libs.addCHeaderModule(b, b.path("lib/jinja_cpp/jinja_wrapper.h"), b.path("lib/jinja_cpp"), target, optimize, "") },
-            .{ .name = "stb", .module = libs.addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, "") },
-            .{ .name = "webp", .module = libs.addCHeaderModule(b, b.path("src/webp_stub.h"), b.path("src"), target, optimize, "") },
+            .{ .name = "jinja_c", .module = c_modules.jinja_c },
+            .{ .name = "stb", .module = c_modules.stb },
+            .{ .name = "webp", .module = c_modules.webp },
         },
     });
     mod.addOptions("pico_build_info", source.options);

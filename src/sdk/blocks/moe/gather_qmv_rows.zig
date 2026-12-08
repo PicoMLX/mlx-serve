@@ -75,7 +75,7 @@ const MoeStatsState = struct {
     moe_rows_fused_layers: u32 = 0,
     moe_sorted_layers: u32 = 0,
 };
-pub const moeStats_shared = @import("../../util/shared.zig").Shared(MoeStatsState, "moe_rows_stats", .{});
+pub const moeStats_shared = @import("../../util/shared.zig").Shared(MoeStatsState, "moe_rows_stats", .{}, @This());
 const device = @import("../../../mlx/device.zig");
 const gather_qmv_vars = @import("gather_qmv.zig");
 const down_reduce_vars = @import("down_reduce.zig");
@@ -510,6 +510,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
 }
 
 test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x4E5F);
     const rnd = prng.random();

@@ -124,7 +124,12 @@ struct ImageGenView: View {
                     promptSection
                     sourceImageSection
                     qualitySection
-                    canvasSection
+                    if sizedBySource {
+                        Text("The edit keeps the picture's shape at about 1 megapixel.")
+                            .font(.app(.caption)).foregroundStyle(.secondary)
+                    } else {
+                        canvasSection
+                    }
                     advancedSection
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
@@ -615,7 +620,7 @@ struct ImageGenView: View {
                     Button("The source image does not fit this model.") {}
                         .disabled(true)
                 } else {
-                    Section("Matching \(sourceRatio ?? "the source image")") {
+                    Section(L10n.format("Matching %@", sourceRatio ?? L10n.text("the source image"))) {
                         ForEach(choices.filter(\.isSourceSize)) { choice in
                             Button(choiceLabel(choice)) {
                                 setCanvas(width: choice.canvas.width, height: choice.canvas.height)
@@ -637,9 +642,9 @@ struct ImageGenView: View {
 
     private func orientationName(_ o: ResolutionOption.Orientation) -> String {
         switch o {
-        case .landscape: return "Landscape"
-        case .square:    return "Square"
-        case .portrait:  return "Portrait"
+        case .landscape: return L10n.text("orientation.landscape", fallback: L10n.text("Landscape"))
+        case .square:    return L10n.text("Square")
+        case .portrait:  return L10n.text("Portrait")
         }
     }
 
@@ -647,7 +652,7 @@ struct ImageGenView: View {
     /// above them already says which.
     private func choiceLabel(_ choice: SourceCanvasChoice) -> String {
         var out = "\(choice.canvas.width) × \(choice.canvas.height)"
-        if let name = choice.name { out += " - \(name)" }
+        if let name = choice.name { out += " - \(L10n.text(name))" }
         return out
     }
 
@@ -679,7 +684,10 @@ struct ImageGenView: View {
     }
 
     /// Generate is gated on the verdict, never on a stale unparseable value.
-    private var customSizeValid: Bool { customResolutionVerdict.isValid }
+    private var customSizeValid: Bool { sizedBySource || customResolutionVerdict.isValid }
+
+    /// The picture sets an edit's size here, so the canvas fields are hidden and never gate Generate.
+    private var sizedBySource: Bool { isEditing && model.editSizedBySource }
 
     /// What the selected model's grid makes of the typed size. Non-numeric or
     /// empty text reads as 0, which the grid already refuses by name.

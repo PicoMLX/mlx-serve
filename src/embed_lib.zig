@@ -34,6 +34,8 @@ comptime {
     _ = @import("pico_engine.zig");
     // One compile unit: the MLX engine's table (`mlx_serve_mlx_api`, which its own code calls through) is here.
     _ = @import("engines/mlx/api.zig");
+    // And every plugin, exporting the tables `plugins/registry.zig` takes by name when the build runs with `-Dunits`.
+    _ = @import("plugins/registry_full.zig");
 }
 
 // Prints the message and traps: a panic in a library has no business symbolizing the host's stack.
