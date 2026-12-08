@@ -744,9 +744,9 @@ export fn pico_ms_detokenize(h: ?*anyopaque, tokens: ?[*]const i32, n: i32, out:
 
 // ── requests
 
-/// `stop` holds the `stop_n` tokens the reply ends on, and on no others; 0 of them runs it to its limit, and a negative
-/// `stop_n` ends it on the model's end tokens.
-export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32, max_tokens: i32, temperature: f32, top_p: f32, stop: ?[*]const i32, stop_n: i32, cb: ?EventCb, ctx: ?*anyopaque) i32 {
+/// The sampling arguments are those of `samplingOf`. `stop` holds the `stop_n` tokens the reply ends on, and on no
+/// others; 0 of them runs it to its limit, and a negative `stop_n` ends it on the model's end tokens.
+export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32, max_tokens: i32, temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, presence_penalty: f32, frequency_penalty: f32, seed: ?*const u64, stop: ?[*]const i32, stop_n: i32, cb: ?EventCb, ctx: ?*anyopaque) i32 {
     const e: *Engine = @ptrCast(@alignCast(h orelse return 1));
     const callback = cb orelse return 1;
     if (in_callback) return 1;
@@ -771,7 +771,8 @@ export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32,
         e.untrack(r);
         return 1;
     }
-    const slot = scheduler.submitNow(e.sch, submission(e, r, ids, budget, temperature, top_p)) catch {
+    const sampling = samplingOf(temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, seed);
+    const slot = scheduler.submitNow(e.sch, submission(e, r, ids, budget, sampling)) catch {
         // Refused: no event of it was passed on (the refused slot's own came on this thread), and none follows.
         e.untrack(r);
         return 1;
@@ -780,17 +781,33 @@ export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32,
     return 0;
 }
 
-/// What the scheduler is asked for one request.
-fn submission(e: *Engine, r: *Request, ids: []const u32, budget: u32, temperature: f32, top_p: f32) scheduler.SubmitParams {
+const SamplingParams = @FieldType(scheduler.SubmitParams, "sampling");
+
+/// The sampler's settings for a request. A `temperature` of 0 or less is greedy. Each other setting is off at a value
+/// that leaves the distribution as it is, and at one outside its range: `top_p` outside (0, 1], a `top_k` of 0 or
+/// less, a `min_p` outside (0, 1], a `repetition_penalty` of 0 or less, and a penalty that isn't finite. `seed` points
+/// at the seed of a sample that repeats, or is null.
+fn samplingOf(temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, presence_penalty: f32, frequency_penalty: f32, seed: ?*const u64) SamplingParams {
     const greedy = !(temperature > 0);
+    return .{
+        .temperature = if (greedy) 0 else temperature,
+        .top_p = if (top_p > 0 and top_p <= 1) top_p else 1,
+        .top_k = if (top_k > 0) @intCast(top_k) else 0,
+        .min_p = if (min_p > 0 and min_p <= 1) min_p else null,
+        .repeat_penalty = if (repetition_penalty > 0 and std.math.isFinite(repetition_penalty)) repetition_penalty else 1,
+        .presence_penalty = if (std.math.isFinite(presence_penalty)) presence_penalty else 0,
+        .frequency_penalty = if (std.math.isFinite(frequency_penalty)) frequency_penalty else 0,
+        .seed = if (seed) |s| s.* else null,
+    };
+}
+
+/// What the scheduler is asked for one request.
+fn submission(e: *Engine, r: *Request, ids: []const u32, budget: u32, sampling: SamplingParams) scheduler.SubmitParams {
     return .{
         .model = e.entry,
         .prompt_ids = ids,
         .sink = .{ .ctx = r, .event = onEvent },
-        .sampling = .{
-            .temperature = if (greedy) 0 else temperature,
-            .top_p = if (top_p > 0 and top_p <= 1) top_p else 1,
-        },
+        .sampling = sampling,
         .eos_token_ids = r.end_ids,
         .max_tokens = budget,
         // The host's stop set and max_tokens are the only ends of a reply, as on the host's own engine.
@@ -860,7 +877,7 @@ const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 fn ignoreEvent(_: ?*anyopaque, _: ?[*]const i32, _: i32, _: i32, _: ?*const [6]i64) callconv(.c) void {}
 
 test "pico_ms: calls without a model or a handle refuse, and say so" {
-    try testing.expectEqual(@as(i32, 4), lib.pico_ms_abi_version());
+    try testing.expectEqual(@as(i32, 5), lib.pico_ms_abi_version());
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve(null));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("relative/dir"));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("/"));
@@ -881,7 +898,7 @@ test "pico_ms: calls without a model or a handle refuse, and say so" {
     var ids: [4]i32 = undefined;
     try testing.expectEqual(@as(i32, -1), pico_ms_tokenize(null, "a", 1, &ids, ids.len));
     try testing.expectEqual(@as(i32, -1), pico_ms_detokenize(null, &ids, 1, null, 0));
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(null, 1, &ids, 1, 1, 0, 0, null, -1, ignoreEvent, null));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(null, 1, &ids, 1, 1, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null));
     var mem: [3]i64 = undefined;
     try testing.expectEqual(@as(i32, -1), pico_ms_model_memory(null, &mem));
     try testing.expectEqual(@as(i64, 0), pico_ms_trim(null, 1));
@@ -955,7 +972,7 @@ test "pico_ms: a request ends only on its stop set or at its limit: the schedule
     const r = try e.newRequest(1, &ends, ignoreEvent, null);
     defer destroy(r);
     const prompt = [_]u32{ 1, 2, 3 };
-    const p = submission(&e, r, &prompt, 64, 0, 0);
+    const p = submission(&e, r, &prompt, 64, samplingOf(0, 0, 0, 0, 0, 0, 0, null));
     try testing.expectEqualSlices(u32, &ends, p.eos_token_ids);
     try testing.expectEqual(@as(u32, 64), p.max_tokens);
     try testing.expect(!p.stop_on_padding);
@@ -1190,7 +1207,7 @@ const Reentry = struct {
             .trim => p.trimmed = pico_ms_trim(p.e, 1 << 30),
             .submit_open => {
                 const prompt = [_]i32{ 1, 2, 3 };
-                p.submitted = pico_ms_submit(p.e, 99, &prompt, prompt.len, 4, 0, 0, null, -1, ignoreEvent, null);
+                p.submitted = pico_ms_submit(p.e, 99, &prompt, prompt.len, 4, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null);
                 p.opened = pico_ms_open("/nonexistent/pico-ms", 0, &p.err, p.err.len);
             },
         }
@@ -1249,6 +1266,8 @@ const Seen = struct {
     usage: [6]i64 = @splat(0),
     /// The first token of the reply, -1 before it.
     first: std.atomic.Value(i64) = .init(-1),
+    /// A hash of the reply's tokens in order, to tell two replies apart.
+    digest: std.atomic.Value(u64) = .init(0xcbf29ce484222325),
 
     fn cb(ctx: ?*anyopaque, tokens: ?[*]const i32, n: i32, status: i32, usage: ?*const [6]i64) callconv(.c) void {
         const s: *Seen = @ptrCast(@alignCast(ctx.?));
@@ -1257,6 +1276,10 @@ const Seen = struct {
             std.debug.assert(tokens != null and n > 0 and usage == null);
             _ = s.first.cmpxchgStrong(-1, tokens.?[0], .acq_rel, .acquire);
             _ = s.tokens.fetchAdd(n, .acq_rel);
+            // One request's batches come in order, from one thread.
+            var digest = s.digest.load(.acquire);
+            for (tokens.?[0..@intCast(n)]) |t| digest = (digest ^ @as(u32, @bitCast(t))) *% 0x100000001b3;
+            s.digest.store(digest, .release);
             _ = s.batches.fetchAdd(1, .acq_rel);
             return;
         }
@@ -1304,12 +1327,12 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
     const long = try gpa.alloc(i32, e.context);
     defer gpa.free(long);
     @memset(long, prompt[0]);
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, long.ptr, @intCast(long.len), 8, 0, 0, null, -1, Seen.cb, &refused));
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, 0, 8, 0, 0, null, -1, Seen.cb, &refused));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, long.ptr, @intCast(long.len), 8, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &refused));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, 0, 8, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &refused));
 
     // Runs to max_tokens.
     var a: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 8, 0, 0, null, -1, Seen.cb, &a));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 8, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &a));
     try a.wait(.final);
     try testing.expectEqual(@as(i32, 3), a.status.load(.acquire));
     try testing.expectEqual(@as(i64, 8), a.tokens.load(.acquire));
@@ -1319,9 +1342,9 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
     // A live id is refused; once cancelled, its final callback still comes, and the id is free again.
     var b: Seen = .{};
     var dup: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, null, -1, Seen.cb, &b));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &b));
     try b.wait(.batch);
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 8, 0, 0, null, -1, Seen.cb, &dup));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 8, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &dup));
     pico_ms_cancel(h, 2);
     try b.wait(.final);
     try testing.expectEqual(@as(i32, 1), b.status.load(.acquire));
@@ -1329,7 +1352,7 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
 
     // Close with a request running: it is cancelled and has its final callback before close returns.
     var c: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, null, -1, Seen.cb, &c));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &c));
     try c.wait(.batch);
     pico_ms_close(h);
     try testing.expectEqual(@as(u32, 1), c.finals.load(.acquire));
@@ -1349,12 +1372,12 @@ test "pico_ms: with a model: a reply ends on the tokens its request names, and o
 
     // A count of stop tokens with none behind it is refused, without a callback.
     var refused: Seen = .{};
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, len, 8, 0, 0, null, 1, Seen.cb, &refused));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, len, 8, 0, 0, 0, 0, 0, 0, 0, null, null, 1, Seen.cb, &refused));
     try testing.expectEqual(@as(u32, 0), refused.finals.load(.acquire));
 
     // Without a set, the reply ends on one of the model's end tokens.
     var natural: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, len, 256, 0, 0, null, -1, Seen.cb, &natural));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, len, 256, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &natural));
     try natural.wait(.final);
     const first = natural.first.load(.acquire);
     try testing.expect(first >= 0);
@@ -1362,7 +1385,7 @@ test "pico_ms: with a model: a reply ends on the tokens its request names, and o
     // A set holding the first token the model writes ends the reply on it, before any token.
     var stopped: Seen = .{};
     const stop = [_]i32{@intCast(first)};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, len, 256, 0, 0, &stop, 1, Seen.cb, &stopped));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, len, 256, 0, 0, 0, 0, 0, 0, 0, null, &stop, 1, Seen.cb, &stopped));
     try stopped.wait(.final);
     try testing.expectEqual(@as(i32, 0), stopped.status.load(.acquire));
     try testing.expectEqual(@as(i64, 0), stopped.tokens.load(.acquire));
@@ -1373,10 +1396,57 @@ test "pico_ms: with a model: a reply ends on the tokens its request names, and o
     const ended = natural.tokens.load(.acquire);
     var unstopped: Seen = .{};
     const none = [_]i32{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 3, prompt.ptr, len, @intCast(ended + 2), 0, 0, &none, 0, Seen.cb, &unstopped));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 3, prompt.ptr, len, @intCast(ended + 2), 0, 0, 0, 0, 0, 0, 0, null, &none, 0, Seen.cb, &unstopped));
     try unstopped.wait(.final);
     try testing.expectEqual(@as(i32, 3), unstopped.status.load(.acquire));
     try testing.expectEqual(ended + 2, unstopped.tokens.load(.acquire));
+}
+
+test "pico_ms: a request's sampling settings reach the sampler, and a setting out of range is off" {
+    const seed: u64 = 7;
+    const on = samplingOf(0.8, 0.9, 40, 0.05, 1.1, 0.5, -0.5, &seed);
+    try testing.expectEqual(@as(f32, 0.8), on.temperature);
+    try testing.expectEqual(@as(f32, 0.9), on.top_p);
+    try testing.expectEqual(@as(u32, 40), on.top_k);
+    try testing.expectEqual(@as(?f32, 0.05), on.min_p);
+    try testing.expectEqual(@as(f32, 1.1), on.repeat_penalty);
+    try testing.expectEqual(@as(f32, 0.5), on.presence_penalty);
+    try testing.expectEqual(@as(f32, -0.5), on.frequency_penalty);
+    try testing.expectEqual(@as(?u64, 7), on.seed);
+
+    const nan = std.math.nan(f32);
+    for ([_]SamplingParams{
+        samplingOf(-1, -1, 0, 0, 0, 0, 0, null),
+        samplingOf(0, 2, -3, 1.5, nan, nan, std.math.inf(f32), null),
+    }) |off| {
+        try testing.expectEqual(@as(f32, 0), off.temperature);
+        try testing.expectEqual(@as(f32, 1), off.top_p);
+        try testing.expectEqual(@as(u32, 0), off.top_k);
+        try testing.expectEqual(@as(?f32, null), off.min_p);
+        try testing.expectEqual(@as(f32, 1), off.repeat_penalty);
+        try testing.expectEqual(@as(f32, 0), off.presence_penalty);
+        try testing.expectEqual(@as(f32, 0), off.frequency_penalty);
+        try testing.expectEqual(@as(?u64, null), off.seed);
+    }
+}
+
+test "pico_ms: with a model: a seeded sample repeats" {
+    const h = try openTestModel(0) orelse return error.SkipZigTest;
+    defer pico_ms_close(h);
+    var buf: [64]i32 = undefined;
+    const prompt = promptOf(h, "Once upon a time", &buf);
+    const len: i32 = @intCast(prompt.len);
+    const seed: u64 = 42;
+    const none = [_]i32{};
+    var runs: [2]Seen = .{ .{}, .{} };
+    for (&runs, 1..) |*run, id| {
+        // Sampled at temperature 1, to its limit, so both replies are as long.
+        try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, id, prompt.ptr, len, 24, 1, 1, 0, 0, 0, 0, 0, &seed, &none, 0, Seen.cb, run));
+        try run.wait(.final);
+    }
+    try testing.expectEqual(@as(i64, 24), runs[0].tokens.load(.acquire));
+    try testing.expectEqual(runs[0].tokens.load(.acquire), runs[1].tokens.load(.acquire));
+    try testing.expectEqual(runs[0].digest.load(.acquire), runs[1].digest.load(.acquire));
 }
 
 test "pico_ms: with a model: racing submitters each get exactly one final callback per accepted request" {
@@ -1393,7 +1463,7 @@ test "pico_ms: with a model: racing submitters each get exactly one final callba
             for (&s.seen, &s.accepted, 0..) |*seen, *ok, i| {
                 const id = base + i;
                 // Short requests: they finish while their submitter is still on its way out of submit.
-                ok.* = pico_ms_submit(handle, id, ids.ptr, @intCast(ids.len), 1 + @as(i32, @intCast(i % 3)), 0, 0, null, -1, Seen.cb, seen) == 0;
+                ok.* = pico_ms_submit(handle, id, ids.ptr, @intCast(ids.len), 1 + @as(i32, @intCast(i % 3)), 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, seen) == 0;
                 if (i % 4 == 0) pico_ms_cancel(handle, id);
             }
         }
@@ -1445,7 +1515,7 @@ test "pico_ms: with a model: a memory limit holds its context, MLX's pool and wi
     var buf: [64]i32 = undefined;
     const prompt = promptOf(h, "The capital of France is", &buf);
     var a: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 4, 0, 0, null, -1, Seen.cb, &a));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 4, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &a));
     try a.wait(.final);
     try testing.expectEqual(@as(i64, 4), a.usage[2]);
     var mem: [3]i64 = undefined;
