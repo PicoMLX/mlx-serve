@@ -12,9 +12,10 @@
 //! `pico_ms_cancel`, `pico_ms_tokenize`, `pico_ms_detokenize`, `pico_ms_model_memory`, `pico_ms_can_serve` and
 //! `pico_ms_load_bytes` work there as anywhere.
 //!
-//! Once `pico_ms_close` has begun, a new submission, tokenize, detokenize or trim on the handle is refused, and close
-//! frees nothing while one that began earlier is still inside. A call that begins after close has returned is the
-//! caller's error: the handle is gone.
+//! Once `pico_ms_close` has begun, a submission, cancel, tokenize, detokenize or trim on the handle is refused before
+//! it reads anything of the engine, and close frees nothing while one that began earlier is still inside. A second
+//! close does nothing. A call after close has returned is refused too, unless a model opened since has the same
+//! address; the handle is gone, so don't count on that.
 //!
 //! What opening a model leaves alone: no signal handler (the `Io` is `init_single_threaded`'s, which installs
 //! none), no environment variable, no listener, no outside plugin, no sleep assertion, and nothing written outside
@@ -93,6 +94,41 @@ var open_mutex: @import("sdk/util/os_mutex.zig").Mutex = .{};
 var open_engine: ?*Engine = null;
 var process_configured = false;
 
+/// The handle calls may use, from its open until its close begins. Under `handle_mutex` a call checks its handle
+/// against it and becomes one of the engine's users (`Engine.enter`) in one step, and close lets go of it there
+/// before it drains: a call that began earlier is one close waits for, and one after reads nothing of the engine.
+/// Apart from `open_mutex`, which a load and a teardown hold for seconds.
+var handle_mutex: @import("sdk/util/os_mutex.zig").Mutex = .{};
+var live_handle: ?*Engine = null;
+
+/// The engine behind `h`, the caller one of its users until `leave`; null, with nothing of it read, when `h` is not
+/// the open handle or its close has begun.
+fn acquire(h: ?*anyopaque) ?*Engine {
+    const p = h orelse return null;
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const e = live_handle orelse return null;
+    if (@intFromPtr(e) != @intFromPtr(p)) return null;
+    return if (e.enter()) e else null;
+}
+
+/// Calls may use `e` from now on.
+fn adopt(e: *Engine) void {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    live_handle = e;
+}
+
+/// Calls with `e` are refused from now on; false when it was not the open handle, as on a second close.
+fn letGo(e: *Engine) bool {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const live = live_handle orelse return false;
+    if (live != e) return false;
+    live_handle = null;
+    return true;
+}
+
 /// Set on the inference thread while it runs one of the caller's callbacks: what would wait on that thread is
 /// refused there (`pico_ms_close`, `pico_ms_trim`, `pico_ms_submit`, `pico_ms_open`).
 threadlocal var in_callback = false;
@@ -163,8 +199,9 @@ const Engine = struct {
     /// Requests past their final callback whose slot the reaper still hands back.
     done: std.ArrayList(*Request) = .empty,
     reaping: u32 = 0,
-    /// Calls inside the engine past its lock: a submission from `track` until it has published or been refused, a
-    /// tokenize, a detokenize, a trim. Close frees nothing while any is.
+    /// Calls inside the engine past its lock: each from `acquire` until `leave` (a submission, a cancel, a tokenize, a
+    /// detokenize, a trim), and a submission again from `track` until it has published or been refused. Close frees
+    /// nothing while any is.
     users: u32 = 0,
     /// Close has begun: no request, tokenize, detokenize or trim is taken.
     closing: bool = false,
@@ -512,6 +549,7 @@ fn openHandle(dir: []const u8, memory_limit: i64, err: ?[*]u8, err_len: i32) ?*a
     };
     e.replaced = replaced;
     open_engine = e;
+    adopt(e);
     return e;
 }
 
@@ -683,6 +721,8 @@ export fn pico_ms_close(h: ?*anyopaque) void {
 }
 
 fn closeHandle(e: *Engine) void {
+    // First, so no call that begins from here on reads the engine, and a second close finds nothing to do.
+    if (!letGo(e)) return;
     e.drain();
     if (e.reaper) |t| t.join();
 
@@ -708,11 +748,10 @@ fn closeHandle(e: *Engine) void {
 // ── tokens
 
 export fn pico_ms_tokenize(h: ?*anyopaque, text: ?[*]const u8, len: i32, out: ?[*]i32, cap: i32) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return -1));
     if (len < 0 or (len > 0 and text == null)) return -1;
     const bytes: []const u8 = if (len > 0) text.?[0..@intCast(len)] else "";
     if (!std.unicode.utf8ValidateSlice(bytes)) return -1;
-    if (!e.enter()) return -1;
+    const e = acquire(h) orelse return -1;
     defer e.leave();
     const ids = e.tok().encode(gpa, bytes) catch return -1;
     defer gpa.free(ids);
@@ -725,11 +764,10 @@ export fn pico_ms_tokenize(h: ?*anyopaque, text: ?[*]const u8, len: i32, out: ?[
 }
 
 export fn pico_ms_detokenize(h: ?*anyopaque, tokens: ?[*]const i32, n: i32, out: ?[*]u8, cap: i32) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return -1));
     if (n < 0 or (n > 0 and tokens == null)) return -1;
     const ids: []const u32 = if (n > 0) @ptrCast(tokens.?[0..@intCast(n)]) else &.{};
     for (ids) |id| if (id > std.math.maxInt(i32)) return -1;
-    if (!e.enter()) return -1;
+    const e = acquire(h) orelse return -1;
     defer e.leave();
     const text = e.tok().decode(gpa, ids, false) catch return -1;
     defer gpa.free(text);
@@ -747,12 +785,13 @@ export fn pico_ms_detokenize(h: ?*anyopaque, tokens: ?[*]const i32, n: i32, out:
 /// The sampling arguments are those of `samplingOf`. `stop` holds the `stop_n` tokens the reply ends on, and on no
 /// others; 0 of them runs it to its limit, and a negative `stop_n` ends it on the model's end tokens.
 export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32, max_tokens: i32, temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, repetition_window: i32, presence_penalty: f32, presence_window: i32, frequency_penalty: f32, frequency_window: i32, seed: ?*const u64, stop: ?[*]const i32, stop_n: i32, cb: ?EventCb, ctx: ?*anyopaque) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return 1));
     const callback = cb orelse return 1;
     if (in_callback) return 1;
     if (n <= 0 or prompt == null) return 1;
     const ids: []const u32 = @ptrCast(prompt.?[0..@intCast(n)]);
     for (ids) |t| if (t > std.math.maxInt(i32)) return 1;
+    const e = acquire(h) orelse return 1;
+    defer e.leave();
     const ends: []const u32 = if (stop_n < 0) e.end_ids else if (stop_n == 0) &.{} else @ptrCast((stop orelse return 1)[0..@intCast(stop_n)]);
     for (ends) |t| if (t > std.math.maxInt(i32)) return 1;
     // The reply needs room for one token at least.
@@ -831,7 +870,9 @@ fn cancelLocked(r: *Request) void {
 }
 
 export fn pico_ms_cancel(h: ?*anyopaque, id: u64) void {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return));
+    // Once close has begun there is nothing left to cancel: it cancels every request itself.
+    const e = acquire(h) orelse return;
+    defer e.leave();
     e.mu.lockUncancelable(e.io);
     defer e.mu.unlock(e.io);
     if (e.findLive(id)) |r| cancelLocked(r);
@@ -861,11 +902,11 @@ fn heldBytes() u64 {
 /// Drops the kept prompt prefixes (on the inference thread, between two passes) and MLX's buffer pool. -1 inside a
 /// callback.
 export fn pico_ms_trim(h: ?*anyopaque, want_bytes: i64) i64 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return 0));
+    if (h == null) return 0;
     // The trim runs on the inference thread, which is running this callback.
     if (in_callback) return -1;
     if (want_bytes <= 0) return 0;
-    if (!e.enter()) return 0;
+    const e = acquire(h) orelse return 0;
     defer e.leave();
     const before = heldBytes();
     // The scheduler clears MLX's pool itself once the job has run.
@@ -954,6 +995,9 @@ fn finishBeforePublish(alloc: std.mem.Allocator) !void {
     var e = ledgerEngine(alloc);
     defer e.live.deinit(gpa);
     defer e.done.deinit(gpa);
+    // Open, so `pico_ms_cancel` reaches the engine.
+    adopt(&e);
+    defer _ = letGo(&e);
     var slot1: Slot = undefined;
     slot1.cancelled = .init(false);
 
@@ -1082,6 +1126,9 @@ test "pico_ms: close does not finish while a submitter whose request already fin
 test "pico_ms: once close has begun, a new submission, tokenize, detokenize and trim are refused" {
     var e = ledgerEngine(gpa);
     defer e.live.deinit(gpa);
+    // Open, so each call gets past the handle to the engine's own check.
+    adopt(&e);
+    defer _ = letGo(&e);
     const r1 = try e.newRequest(1, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r1));
     var d: Drain = .{ .e = &e };
@@ -1101,6 +1148,55 @@ test "pico_ms: once close has begun, a new submission, tokenize, detokenize and 
     try testing.expectEqual(@as(i32, -1), tokenized);
     try testing.expectEqual(@as(i32, -1), detokenized);
     try testing.expectEqual(@as(i64, 0), trimmed);
+}
+
+/// Every call that reads the engine, on a handle its close has let go of, from a thread of its own.
+const StaleCalls = struct {
+    e: *Engine,
+    submitted: i32 = 0,
+    tokenized: i32 = 0,
+    detokenized: i32 = 0,
+    trimmed: i64 = -2,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(c: *StaleCalls) void {
+        const prompt = [_]i32{ 1, 2, 3 };
+        c.submitted = pico_ms_submit(c.e, 1, &prompt, prompt.len, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null);
+        var ids: [4]i32 = undefined;
+        c.tokenized = pico_ms_tokenize(c.e, "a", 1, &ids, ids.len);
+        c.detokenized = pico_ms_detokenize(c.e, &prompt, prompt.len, null, 0);
+        c.trimmed = pico_ms_trim(c.e, 1);
+        pico_ms_cancel(c.e, 1);
+        c.done.store(true, .release);
+    }
+};
+
+test "pico_ms: a call on a handle its close has let go of reads nothing of the engine, and a second close does nothing" {
+    var e = ledgerEngine(gpa);
+    defer e.live.deinit(gpa);
+    // What a drained engine says, with room for the prompt: a call that read it would go on to its lock.
+    e.context = 4096;
+    e.closing = true;
+    adopt(&e);
+    // What close does first; a second close finds the handle gone.
+    try testing.expect(letGo(&e));
+    try testing.expect(!letGo(&e));
+    // In place of an engine already freed, its lock is held: a call that took it would wait.
+    e.mu.lockUncancelable(e.io);
+    var c: StaleCalls = .{ .e = &e };
+    const t = try std.Thread.spawn(.{}, StaleCalls.run, .{&c});
+    var waited_ms: u32 = 0;
+    while (!c.done.load(.acquire) and waited_ms < 2_000) : (waited_ms += 10) {
+        std.Io.sleep(theIo(), .fromMilliseconds(10), .awake) catch {};
+    }
+    const returned = c.done.load(.acquire);
+    e.mu.unlock(e.io);
+    t.join();
+    try testing.expect(returned);
+    try testing.expectEqual(@as(i32, 1), c.submitted);
+    try testing.expectEqual(@as(i32, -1), c.tokenized);
+    try testing.expectEqual(@as(i32, -1), c.detokenized);
+    try testing.expectEqual(@as(i64, 0), c.trimmed);
 }
 
 test "pico_ms: a live id is refused, and a closing engine takes no request" {
