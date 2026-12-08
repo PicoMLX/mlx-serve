@@ -51,7 +51,7 @@ jobs:
           path = "zig-out/lib/libPicoMlxServe.dylib"
           library = ctypes.CDLL(path)
           library.pico_ms_abi_version.restype = ctypes.c_int32
-          assert library.pico_ms_abi_version() == 3
+          assert library.pico_ms_abi_version() == 4
           library.pico_ms_build_info_v1.restype = ctypes.c_char_p
           info = json.loads(library.pico_ms_build_info_v1())
           assert info == {
