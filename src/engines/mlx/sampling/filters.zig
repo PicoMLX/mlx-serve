@@ -382,6 +382,157 @@ pub fn applyPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, generated_ids:
     try mlx.check(mlx.mlx_subtract(res, current, subtract, s));
 }
 
+/// mlx-lm's penalties (`SamplingParams.mlx_lm`): each reads the latest of its window's tokens, the prompt's first and
+/// then the reply's, and they apply in turn: repetition, presence, frequency.
+pub fn applyWindowedPenalties(res: *mlx.mlx_array, logits: mlx.mlx_array, prompt: []const u32, generated: []const u32, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+    const steps = [_]struct { on: bool, window: u32, alone: SamplingParams }{
+        .{ .on = sampling.repeat_penalty != 1.0, .window = sampling.repetition_window, .alone = .{ .repeat_penalty = sampling.repeat_penalty } },
+        .{ .on = sampling.presence_penalty != 0.0, .window = sampling.presence_window, .alone = .{ .presence_penalty = sampling.presence_penalty } },
+        .{ .on = sampling.frequency_penalty != 0.0, .window = sampling.frequency_window, .alone = .{ .frequency_penalty = sampling.frequency_penalty } },
+    };
+    var current = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(current);
+    try mlx.check(mlx.mlx_array_set(&current, logits));
+    for (steps) |step| {
+        if (!step.on or step.window == 0) continue;
+        const ids = try latestTokens(step.window, prompt, generated);
+        defer std.heap.page_allocator.free(ids);
+        if (ids.len == 0) continue;
+        var next = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(next);
+        try applyPenalties(&next, current, ids, step.alone, s);
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+    try mlx.check(mlx.mlx_array_set(res, current));
+}
+
+/// The latest `window` tokens of the prompt followed by the reply. The caller frees them.
+fn latestTokens(window: u32, prompt: []const u32, generated: []const u32) ![]u32 {
+    const from_reply = @min(window, generated.len);
+    const from_prompt = @min(window - from_reply, prompt.len);
+    const ids = try std.heap.page_allocator.alloc(u32, from_prompt + from_reply);
+    @memcpy(ids[0..from_prompt], prompt[prompt.len - from_prompt ..]);
+    @memcpy(ids[from_prompt..], generated[generated.len - from_reply ..]);
+    return ids;
+}
+
+/// mlx-lm's filters (`SamplingParams.mlx_lm`): the log-softmax (in f32 when the logits are bf16), then top-p, min-p
+/// and top-k on it in that order, then the temperature. With no filter on, the logits scaled by the temperature, as
+/// mlx-lm's categorical sampler does. The result is what a categorical draw reads; the caller handles greedy.
+pub fn applyMlxLmFilters(res: *mlx.mlx_array, logits: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !void {
+    const top_p = sampling.top_p > 0 and sampling.top_p < 1;
+    const min_p = (sampling.min_p orelse 0) > 0;
+    const top_k = sampling.top_k > 0;
+    const inv_temp = mlx.mlx_array_new_float(1.0 / sampling.temperature);
+    defer _ = mlx.mlx_array_free(inv_temp);
+    if (!top_p and !min_p and !top_k) {
+        try mlx.check(mlx.mlx_multiply(res, logits, inv_temp, s));
+        return;
+    }
+    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+
+    var current = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(current);
+    if (mlx.mlx_array_dtype(logits) == .bfloat16) {
+        try mlx.check(mlx.mlx_astype(&current, logits, .float32, s));
+    } else try mlx.check(mlx.mlx_array_set(&current, logits));
+    {
+        var lse = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lse);
+        try mlx.check(mlx.mlx_logsumexp_axis(&lse, current, -1, true, s));
+        var next = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_subtract(&next, current, lse, s));
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+
+    // Top-p: in ascending order, keep the tokens whose cumulative probability exceeds 1 - top_p, and the top one.
+    if (top_p) {
+        var order = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(order);
+        try mlx.check(mlx.mlx_argsort_axis(&order, current, -1, s));
+        var sorted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sorted);
+        try mlx.check(mlx.mlx_take_along_axis(&sorted, current, order, -1, s));
+        var probs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(probs);
+        try mlx.check(mlx.mlx_exp(&probs, sorted, s));
+        var cumulative = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cumulative);
+        try mlx.check(mlx.mlx_cumsum_axis(&cumulative, probs, -1, false, true, mlx.mlx_optional_dtype.none(), s));
+        const shape = mlx.getShape(cumulative);
+        const rank = shape.len;
+        var start: [8]c_int = undefined;
+        var stop: [8]c_int = undefined;
+        var strides: [8]c_int = undefined;
+        for (0..rank) |d| {
+            start[d] = 0;
+            stop[d] = shape[d];
+            strides[d] = 1;
+        }
+        start[rank - 1] = shape[rank - 1] - 1;
+        var total = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(total);
+        try mlx.check(mlx.mlx_slice(&total, cumulative, &start, rank, &stop, rank, &strides, rank, s));
+        const floor = mlx.mlx_array_new_float(1 - sampling.top_p);
+        defer _ = mlx.mlx_array_free(floor);
+        var above = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(above);
+        try mlx.check(mlx.mlx_greater(&above, cumulative, floor, s));
+        var top = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(top);
+        try mlx.check(mlx.mlx_greater_equal(&top, cumulative, total, s));
+        var kept = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kept);
+        try mlx.check(mlx.mlx_logical_or(&kept, above, top, s));
+        var filtered = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(filtered);
+        try mlx.check(mlx.mlx_where(&filtered, kept, sorted, neg_inf, s));
+        var next = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_put_along_axis(&next, current, order, filtered, -1, s));
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+    // Min-p: keep the tokens at least min_p times as likely as the likeliest.
+    if (min_p) {
+        var next = mlx.mlx_array_new();
+        try applyMinP(&next, current, sampling.min_p.?, s);
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+    // Top-k: the k likeliest.
+    const shape = mlx.getShape(current);
+    if (top_k and @as(i64, sampling.top_k) < shape[shape.len - 1]) {
+        const k: c_int = @intCast(sampling.top_k);
+        var negated = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(negated);
+        try mlx.check(mlx.mlx_negative(&negated, current, s));
+        var parts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(parts);
+        try mlx.check(mlx.mlx_argpartition_axis(&parts, negated, k - 1, -1, s));
+        const rank = shape.len;
+        var start: [8]c_int = undefined;
+        var stop: [8]c_int = undefined;
+        var strides: [8]c_int = undefined;
+        for (0..rank) |d| {
+            start[d] = 0;
+            stop[d] = shape[d];
+            strides[d] = 1;
+        }
+        start[rank - 1] = k;
+        var dropped = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dropped);
+        try mlx.check(mlx.mlx_slice(&dropped, parts, &start, rank, &stop, rank, &strides, rank, s));
+        var next = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_put_along_axis(&next, current, dropped, neg_inf, -1, s));
+        _ = mlx.mlx_array_free(current);
+        current = next;
+    }
+    try mlx.check(mlx.mlx_multiply(res, current, inv_temp, s));
+}
+
 /// Greedy argmax over the last axis.
 pub fn argmax(last_logits: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
     var argmax_arr = mlx.mlx_array_new();

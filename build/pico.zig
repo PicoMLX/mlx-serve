@@ -23,6 +23,7 @@ const exports = [_][]const u8{
     "pico_ms_can_serve",    "pico_ms_load_bytes",  "pico_ms_open",   "pico_ms_close",
     "pico_ms_tokenize",     "pico_ms_detokenize",  "pico_ms_submit", "pico_ms_cancel",
     "pico_ms_model_memory", "pico_ms_trim", "pico_ms_build_info_v1", "pico_ms_min_memory_limit",
+    "pico_ms_model_support_v1",
 };
 
 /// mlx-c first: each archive resolves against the ones after it.

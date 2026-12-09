@@ -192,6 +192,11 @@ pub const SubmitParams = struct {
     eos_token_ids: []const u32,
     max_tokens: u32,
     timeout_ns: u64 = 0,
+    /// Three token 0s in a row end the reply. Off for a host that ends a reply only on the tokens it names
+    /// (`eos_token_ids`) or at `max_tokens`.
+    stop_on_padding: bool = true,
+    /// A tail that repeats a short cycle ends the reply (`loopGuardTick`). Off for the same kind of host.
+    stop_on_repetition: bool = true,
     enable_pld: bool = false,
     enable_drafter: bool = false,
     drafter: ?*handles.DrafterModel = null,

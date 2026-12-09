@@ -90,6 +90,7 @@ pub const Generator = struct {
     /// the ordinary repetition-stop policy.
     loop_guard_start: usize = 0,
     consecutive_pad: u32 = 0, // count of consecutive token-0 (pad) generations
+    stop_on_padding: bool = true, // three token 0s in a row end the reply (`SubmitParams.stop_on_padding`)
     timeout_ns: u64, // 0 = no timeout; measures SILENCE, not total time (see StallClock)
     stall: StallClock = .{},
     timer: io_util.Stopwatch,

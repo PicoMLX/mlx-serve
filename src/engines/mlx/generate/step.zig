@@ -255,7 +255,7 @@ pub fn nextReasoningStep(self: *Generator, allocator: std.mem.Allocator, constra
             }
         }
     }
-    if (token == 0) {
+    if (token == 0 and self.stop_on_padding) {
         self.consecutive_pad += 1;
         if (self.consecutive_pad >= 3) {
             _ = mlx.mlx_array_free(step_logits);
@@ -370,7 +370,7 @@ pub fn nextChoiceStep(self: *Generator, allocator: std.mem.Allocator, constraint
             return null;
         }
     }
-    if (token == 0) {
+    if (token == 0 and self.stop_on_padding) {
         self.consecutive_pad += 1;
         if (self.consecutive_pad >= 3) {
             self.done = true;
@@ -534,7 +534,7 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
             return null;
         }
     }
-    if (token == 0) {
+    if (token == 0 and self.stop_on_padding) {
         self.consecutive_pad += 1;
         if (self.consecutive_pad >= 3) {
             if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
@@ -601,7 +601,7 @@ pub fn checkStop(self: *Generator) !bool {
         self.finish_reason = "length";
         return true;
     }
-    if (tokenStops(self.next_token_id, self.eos_token_ids, &self.consecutive_pad)) {
+    if (tokenStops(self.next_token_id, self.eos_token_ids, if (self.stop_on_padding) &self.consecutive_pad else null)) {
         self.done = true;
         self.finish_reason = "stop";
         return true;

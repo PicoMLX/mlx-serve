@@ -9,6 +9,8 @@ const ssmSnapshotDeinit = transformer_mod.ssmSnapshotDeinit;
 const ssmRestore = transformer_mod.ssmRestore;
 const Generator = @import("generator.zig").Generator;
 const applyPenalties = @import("../sampling/filters.zig").applyPenalties;
+const applyWindowedPenalties = @import("../sampling/filters.zig").applyWindowedPenalties;
+const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 
 
@@ -78,14 +80,24 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     defer self.sampling.draw +%= 1;
-    if (self.sampling.penalized() and self.generated_ids.items.len > 0) {
+    return samplePenalized(logits, self.prompt_ids_owned, self.generated_ids.items, self.sampling, self.xfm.s);
+}
+
+/// A lazy draw after the penalties: over the reply so far, or under `SamplingParams.mlx_lm` over the latest tokens of
+/// the prompt and the reply, so the first draw has them too.
+pub fn samplePenalized(logits: mlx.mlx_array, prompt: []const u32, generated: []const u32, sampling: SamplingParams, s: mlx.mlx_stream) mlx.mlx_array {
+    if (sampling.penalized() and (generated.len > 0 or (sampling.mlx_lm and prompt.len > 0))) {
         var pen = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(pen);
-        if (applyPenalties(&pen, logits, self.generated_ids.items, self.sampling, self.xfm.s)) |_| {
-            return sampleTokenLazy(pen, self.sampling, self.xfm.s);
+        const applied = if (sampling.mlx_lm)
+            applyWindowedPenalties(&pen, logits, prompt, generated, sampling, s)
+        else
+            applyPenalties(&pen, logits, generated, sampling, s);
+        if (applied) |_| {
+            return sampleTokenLazy(pen, sampling, s);
         } else |err| log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
     }
-    return sampleTokenLazy(logits, self.sampling, self.xfm.s);
+    return sampleTokenLazy(logits, sampling, s);
 }
 
 /// The token the next publish emits; a pipelined one is resolved now (one sync).

@@ -12,9 +12,10 @@
 //! `pico_ms_cancel`, `pico_ms_tokenize`, `pico_ms_detokenize`, `pico_ms_model_memory`, `pico_ms_can_serve` and
 //! `pico_ms_load_bytes` work there as anywhere.
 //!
-//! Once `pico_ms_close` has begun, a new submission, tokenize, detokenize or trim on the handle is refused, and close
-//! frees nothing while one that began earlier is still inside. A call that begins after close has returned is the
-//! caller's error: the handle is gone.
+//! Once `pico_ms_close` has begun, a submission, cancel, tokenize, detokenize or trim on the handle is refused before
+//! it reads anything of the engine, and close frees nothing while one that began earlier is still inside. A second
+//! close does nothing. A call after close has returned is refused too, unless a model opened since has the same
+//! address; the handle is gone, so don't count on that.
 //!
 //! What opening a model leaves alone: no signal handler (the `Io` is `init_single_threaded`'s, which installs
 //! none), no environment variable, no listener, no outside plugin, no sleep assertion, and nothing written outside
@@ -93,12 +94,52 @@ var open_mutex: @import("sdk/util/os_mutex.zig").Mutex = .{};
 var open_engine: ?*Engine = null;
 var process_configured = false;
 
+/// The handle calls may use, from its open until its close begins. Under `handle_mutex` a call checks its handle
+/// against it and becomes one of the engine's users (`Engine.enter`) in one step, and close lets go of it there
+/// before it drains: a call that began earlier is one close waits for, and one after reads nothing of the engine.
+/// Apart from `open_mutex`, which a load and a teardown hold for seconds.
+var handle_mutex: @import("sdk/util/os_mutex.zig").Mutex = .{};
+var live_handle: ?*Engine = null;
+
+/// The engine behind `h`, the caller one of its users until `leave`; null, with nothing of it read, when `h` is not
+/// the open handle or its close has begun.
+fn acquire(h: ?*anyopaque) ?*Engine {
+    const p = h orelse return null;
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const e = live_handle orelse return null;
+    if (@intFromPtr(e) != @intFromPtr(p)) return null;
+    return if (e.enter()) e else null;
+}
+
+/// Calls may use `e` from now on.
+fn adopt(e: *Engine) void {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    live_handle = e;
+}
+
+/// Calls with `e` are refused from now on; false when it was not the open handle, as on a second close.
+fn letGo(e: *Engine) bool {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const live = live_handle orelse return false;
+    if (live != e) return false;
+    live_handle = null;
+    return true;
+}
+
 /// Set on the inference thread while it runs one of the caller's callbacks: what would wait on that thread is
 /// refused there (`pico_ms_close`, `pico_ms_trim`, `pico_ms_submit`, `pico_ms_open`).
 threadlocal var in_callback = false;
 
 fn release(r: *Request) void {
-    if (r.refs.fetchSub(1, .acq_rel) == 1) r.alloc.destroy(r);
+    if (r.refs.fetchSub(1, .acq_rel) == 1) destroy(r);
+}
+
+fn destroy(r: *Request) void {
+    r.alloc.free(r.end_ids);
+    r.alloc.destroy(r);
 }
 
 fn deliver(r: *Request, tokens: ?[*]const i32, n: i32, status: i32, usage: ?*const [6]i64) void {
@@ -127,6 +168,8 @@ const Request = struct {
     prompt_tokens: u32 = 0,
     cached: u32 = 0,
     generated: i64 = 0,
+    /// The tokens this request's reply ends on, its own copy: the caller's, or the model's end tokens.
+    end_ids: []u32 = &.{},
     /// An end token the engine handed over as a generated token: the reply ends there.
     end_token: i64 = -1,
     /// Past its final callback (under `Engine.mu`).
@@ -156,8 +199,9 @@ const Engine = struct {
     /// Requests past their final callback whose slot the reaper still hands back.
     done: std.ArrayList(*Request) = .empty,
     reaping: u32 = 0,
-    /// Calls inside the engine past its lock: a submission from `track` until it has published or been refused, a
-    /// tokenize, a detokenize, a trim. Close frees nothing while any is.
+    /// Calls inside the engine past its lock: each from `acquire` until `leave` (a submission, a cancel, a tokenize, a
+    /// detokenize, a trim), and a submission again from `track` until it has published or been refused. Close frees
+    /// nothing while any is.
     users: u32 = 0,
     /// Close has begun: no request, tokenize, detokenize or trim is taken.
     closing: bool = false,
@@ -192,9 +236,14 @@ const Engine = struct {
         e.cond.broadcast(e.io);
     }
 
-    fn newRequest(e: *Engine, id: u64, cb: EventCb, ctx: ?*anyopaque) !*Request {
+    fn newRequest(e: *Engine, id: u64, end_ids: []const u32, cb: EventCb, ctx: ?*anyopaque) !*Request {
+        const ends = try e.alloc.dupe(u32, end_ids);
+        errdefer e.alloc.free(ends);
         const r = try e.alloc.create(Request);
-        r.* = .{ .engine = e, .alloc = e.alloc, .id = id, .cb = cb, .ctx = ctx, .submitter = std.Thread.getCurrentId() };
+        r.* = .{
+            .engine = e, .alloc = e.alloc, .id = id, .cb = cb, .ctx = ctx, .submitter = std.Thread.getCurrentId(),
+            .end_ids = ends,
+        };
         return r;
     }
 
@@ -237,7 +286,7 @@ const Engine = struct {
         e.users -= 1;
         e.cond.broadcast(e.io);
         e.mu.unlock(e.io);
-        r.alloc.destroy(r);
+        destroy(r);
     }
 
     /// The submitter's last word on `r`: the slot the scheduler gave it, unless `r` has finished (the slot may then
@@ -293,8 +342,8 @@ const Engine = struct {
 
 // ── sink: the scheduler's events for one request, on the inference thread
 
-fn isEnd(e: *const Engine, token: u32) bool {
-    for (e.end_ids) |id| if (id == token) return true;
+fn isEnd(r: *const Request, token: u32) bool {
+    for (r.end_ids) |id| if (id == token) return true;
     return false;
 }
 
@@ -312,7 +361,7 @@ fn onEvent(ctx: *anyopaque, slot_addr: u64, ev: *const abi.Event) callconv(.c) a
             const ids = abi.items(u32, ev.tokens);
             // The engine ends a reply before its end token; one that still arrives as a token ends it here.
             const n = for (ids, 0..) |t, i| {
-                if (isEnd(e, t)) break i;
+                if (isEnd(r, t)) break i;
             } else ids.len;
             if (n > 0) {
                 r.generated += @intCast(n);
@@ -338,7 +387,7 @@ fn onEvent(ctx: *anyopaque, slot_addr: u64, ev: *const abi.Event) callconv(.c) a
                 end = r.end_token;
             } else if (status == .stopped) {
                 // The generator stopped on the token it was about to yield.
-                if (slot.legacy_gen) |*g| if (isEnd(e, g.next_token_id)) {
+                if (slot.legacy_gen) |*g| if (isEnd(r, g.next_token_id)) {
                     end = g.next_token_id;
                 };
             }
@@ -386,12 +435,18 @@ fn hasFile(io: std.Io, dir: []const u8, name: []const u8) bool {
 fn servedConfig(io: std.Io, dir: []const u8) !ModelConfig {
     var config = try model_mod.parseConfig(io, gpa, dir);
     errdefer config.deinit(gpa);
-    // Only a plugin of the tree serves a pack (`load.zig`); a media pack is no text model.
-    const binding = config.plugin orelse return error.UnsupportedModel;
-    if (binding.outside or gen_mod.modalityFromType(config.model_type) != null) return error.UnsupportedModel;
-    if (binding.parsed.caps.embed or binding.parsed.caps.companion or binding.parsed.caps.drafter) return error.UnsupportedModel;
+    if (!servesText(&config)) return error.UnsupportedModel;
     if (!hasFile(io, dir, "tokenizer.json") and !hasFile(io, dir, "vocab.json")) return error.TokenizerMissing;
     return config;
+}
+
+/// Whether this library runs `config` as a text model: only a plugin of the tree serves a pack (`load.zig`), a media
+/// pack is no text model, and nor is a pack that parses as an embedder, a companion or a drafter. `pico_ms_can_serve`
+/// goes by it, and the model-support export (`embed_lib.zig`) is tested against it.
+pub fn servesText(config: *const ModelConfig) bool {
+    const binding = config.plugin orelse return false;
+    if (binding.outside or gen_mod.modalityFromType(config.model_type) != null) return false;
+    return !(binding.parsed.caps.embed or binding.parsed.caps.companion or binding.parsed.caps.drafter);
 }
 
 /// tokenizer_config.json's `eos_token`, the token a chat turn ends on, in `gpa`; null when the file names none.
@@ -494,6 +549,7 @@ fn openHandle(dir: []const u8, memory_limit: i64, err: ?[*]u8, err_len: i32) ?*a
     };
     e.replaced = replaced;
     open_engine = e;
+    adopt(e);
     return e;
 }
 
@@ -665,6 +721,8 @@ export fn pico_ms_close(h: ?*anyopaque) void {
 }
 
 fn closeHandle(e: *Engine) void {
+    // First, so no call that begins from here on reads the engine, and a second close finds nothing to do.
+    if (!letGo(e)) return;
     e.drain();
     if (e.reaper) |t| t.join();
 
@@ -690,11 +748,10 @@ fn closeHandle(e: *Engine) void {
 // ── tokens
 
 export fn pico_ms_tokenize(h: ?*anyopaque, text: ?[*]const u8, len: i32, out: ?[*]i32, cap: i32) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return -1));
     if (len < 0 or (len > 0 and text == null)) return -1;
     const bytes: []const u8 = if (len > 0) text.?[0..@intCast(len)] else "";
     if (!std.unicode.utf8ValidateSlice(bytes)) return -1;
-    if (!e.enter()) return -1;
+    const e = acquire(h) orelse return -1;
     defer e.leave();
     const ids = e.tok().encode(gpa, bytes) catch return -1;
     defer gpa.free(ids);
@@ -707,11 +764,10 @@ export fn pico_ms_tokenize(h: ?*anyopaque, text: ?[*]const u8, len: i32, out: ?[
 }
 
 export fn pico_ms_detokenize(h: ?*anyopaque, tokens: ?[*]const i32, n: i32, out: ?[*]u8, cap: i32) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return -1));
     if (n < 0 or (n > 0 and tokens == null)) return -1;
     const ids: []const u32 = if (n > 0) @ptrCast(tokens.?[0..@intCast(n)]) else &.{};
     for (ids) |id| if (id > std.math.maxInt(i32)) return -1;
-    if (!e.enter()) return -1;
+    const e = acquire(h) orelse return -1;
     defer e.leave();
     const text = e.tok().decode(gpa, ids, false) catch return -1;
     defer gpa.free(text);
@@ -726,21 +782,26 @@ export fn pico_ms_detokenize(h: ?*anyopaque, tokens: ?[*]const i32, n: i32, out:
 
 // ── requests
 
-export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32, max_tokens: i32, temperature: f32, top_p: f32, cb: ?EventCb, ctx: ?*anyopaque) i32 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return 1));
+/// The sampling arguments are those of `samplingOf`. `stop` holds the `stop_n` tokens the reply ends on, and on no
+/// others; 0 of them runs it to its limit, and a negative `stop_n` ends it on the model's end tokens.
+export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32, max_tokens: i32, temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, repetition_window: i32, presence_penalty: f32, presence_window: i32, frequency_penalty: f32, frequency_window: i32, seed: ?*const u64, stop: ?[*]const i32, stop_n: i32, cb: ?EventCb, ctx: ?*anyopaque) i32 {
     const callback = cb orelse return 1;
     if (in_callback) return 1;
     if (n <= 0 or prompt == null) return 1;
     const ids: []const u32 = @ptrCast(prompt.?[0..@intCast(n)]);
     for (ids) |t| if (t > std.math.maxInt(i32)) return 1;
+    const e = acquire(h) orelse return 1;
+    defer e.leave();
+    const ends: []const u32 = if (stop_n < 0) e.end_ids else if (stop_n == 0) &.{} else @ptrCast((stop orelse return 1)[0..@intCast(stop_n)]);
+    for (ends) |t| if (t > std.math.maxInt(i32)) return 1;
     // The reply needs room for one token at least.
     if (ids.len >= e.context) return 1;
     const room: u32 = e.context - @as(u32, @intCast(ids.len));
     const budget: u32 = if (max_tokens <= 0) room else @min(@as(u32, @intCast(max_tokens)), room);
 
-    const r = e.newRequest(id, callback, ctx) catch return 1;
+    const r = e.newRequest(id, ends, callback, ctx) catch return 1;
     if (!e.track(r)) {
-        r.alloc.destroy(r);
+        destroy(r);
         return 1;
     }
     // What the server asks before it queues a prompt: whether its prefill and reply fit in memory now.
@@ -749,24 +810,56 @@ export fn pico_ms_submit(h: ?*anyopaque, id: u64, prompt: ?[*]const i32, n: i32,
         e.untrack(r);
         return 1;
     }
-    const greedy = !(temperature > 0);
-    const slot = scheduler.submitNow(e.sch, .{
-        .model = e.entry,
-        .prompt_ids = ids,
-        .sink = .{ .ctx = r, .event = onEvent },
-        .sampling = .{
-            .temperature = if (greedy) 0 else temperature,
-            .top_p = if (top_p > 0 and top_p <= 1) top_p else 1,
-        },
-        .eos_token_ids = e.config().eosTokenSlice(),
-        .max_tokens = budget,
-    }) catch {
+    const sampling = samplingOf(temperature, top_p, top_k, min_p, repetition_penalty, repetition_window, presence_penalty, presence_window, frequency_penalty, frequency_window, seed);
+    const slot = scheduler.submitNow(e.sch, submission(e, r, ids, budget, sampling)) catch {
         // Refused: no event of it was passed on (the refused slot's own came on this thread), and none follows.
         e.untrack(r);
         return 1;
     };
     e.publish(r, slot);
     return 0;
+}
+
+const SamplingParams = @FieldType(scheduler.SubmitParams, "sampling");
+
+/// The sampler's settings for a request, which it applies as mlx-lm does (`SamplingParams.mlx_lm`). A `temperature`
+/// of 0 or less is greedy. Each other setting is off at a value that leaves the distribution as it is, and at one
+/// outside its range: `top_p` outside (0, 1], a `top_k` of 0 or less, a `min_p` outside (0, 1], a
+/// `repetition_penalty` of 0 or less, and a penalty that isn't finite. Each penalty reads the latest tokens of the
+/// prompt and the reply, as many as its window, and is off with a window of 0 or less. `seed` points at the seed of a
+/// sample that repeats, or is null. The flag holds for every draw because the library asks for no logprobs: a
+/// request that did would take the sync sampler, which samples in the server's order.
+fn samplingOf(temperature: f32, top_p: f32, top_k: i32, min_p: f32, repetition_penalty: f32, repetition_window: i32, presence_penalty: f32, presence_window: i32, frequency_penalty: f32, frequency_window: i32, seed: ?*const u64) SamplingParams {
+    const greedy = !(temperature > 0);
+    return .{
+        .temperature = if (greedy) 0 else temperature,
+        .top_p = if (top_p > 0 and top_p <= 1) top_p else 1,
+        .top_k = if (top_k > 0) @intCast(top_k) else 0,
+        .min_p = if (min_p > 0 and min_p <= 1) min_p else null,
+        .repeat_penalty = if (repetition_penalty > 0 and std.math.isFinite(repetition_penalty) and repetition_window > 0) repetition_penalty else 1,
+        .presence_penalty = if (std.math.isFinite(presence_penalty) and presence_window > 0) presence_penalty else 0,
+        .frequency_penalty = if (std.math.isFinite(frequency_penalty) and frequency_window > 0) frequency_penalty else 0,
+        .seed = if (seed) |s| s.* else null,
+        .mlx_lm = true,
+        .repetition_window = @intCast(@max(repetition_window, 0)),
+        .presence_window = @intCast(@max(presence_window, 0)),
+        .frequency_window = @intCast(@max(frequency_window, 0)),
+    };
+}
+
+/// What the scheduler is asked for one request.
+fn submission(e: *Engine, r: *Request, ids: []const u32, budget: u32, sampling: SamplingParams) scheduler.SubmitParams {
+    return .{
+        .model = e.entry,
+        .prompt_ids = ids,
+        .sink = .{ .ctx = r, .event = onEvent },
+        .sampling = sampling,
+        .eos_token_ids = r.end_ids,
+        .max_tokens = budget,
+        // The host's stop set and max_tokens are the only ends of a reply, as on the host's own engine.
+        .stop_on_padding = false,
+        .stop_on_repetition = false,
+    };
 }
 
 /// Caller holds `mu`, so the request is live and its slot (when the scheduler has one) is not yet handed back. The
@@ -777,7 +870,9 @@ fn cancelLocked(r: *Request) void {
 }
 
 export fn pico_ms_cancel(h: ?*anyopaque, id: u64) void {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return));
+    // Once close has begun there is nothing left to cancel: it cancels every request itself.
+    const e = acquire(h) orelse return;
+    defer e.leave();
     e.mu.lockUncancelable(e.io);
     defer e.mu.unlock(e.io);
     if (e.findLive(id)) |r| cancelLocked(r);
@@ -807,11 +902,11 @@ fn heldBytes() u64 {
 /// Drops the kept prompt prefixes (on the inference thread, between two passes) and MLX's buffer pool. -1 inside a
 /// callback.
 export fn pico_ms_trim(h: ?*anyopaque, want_bytes: i64) i64 {
-    const e: *Engine = @ptrCast(@alignCast(h orelse return 0));
+    if (h == null) return 0;
     // The trim runs on the inference thread, which is running this callback.
     if (in_callback) return -1;
     if (want_bytes <= 0) return 0;
-    if (!e.enter()) return 0;
+    const e = acquire(h) orelse return 0;
     defer e.leave();
     const before = heldBytes();
     // The scheduler clears MLX's pool itself once the job has run.
@@ -830,7 +925,7 @@ const memory_ceiling = @import("host/registry/memory_ceiling.zig");
 fn ignoreEvent(_: ?*anyopaque, _: ?[*]const i32, _: i32, _: i32, _: ?*const [6]i64) callconv(.c) void {}
 
 test "pico_ms: calls without a model or a handle refuse, and say so" {
-    try testing.expectEqual(@as(i32, 3), lib.pico_ms_abi_version());
+    try testing.expectEqual(@as(i32, 5), lib.pico_ms_abi_version());
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve(null));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("relative/dir"));
     try testing.expectEqual(@as(i32, 0), pico_ms_can_serve("/"));
@@ -851,7 +946,7 @@ test "pico_ms: calls without a model or a handle refuse, and say so" {
     var ids: [4]i32 = undefined;
     try testing.expectEqual(@as(i32, -1), pico_ms_tokenize(null, "a", 1, &ids, ids.len));
     try testing.expectEqual(@as(i32, -1), pico_ms_detokenize(null, &ids, 1, null, 0));
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(null, 1, &ids, 1, 1, 0, 0, ignoreEvent, null));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(null, 1, &ids, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null));
     var mem: [3]i64 = undefined;
     try testing.expectEqual(@as(i32, -1), pico_ms_model_memory(null, &mem));
     try testing.expectEqual(@as(i64, 0), pico_ms_trim(null, 1));
@@ -900,14 +995,17 @@ fn finishBeforePublish(alloc: std.mem.Allocator) !void {
     var e = ledgerEngine(alloc);
     defer e.live.deinit(gpa);
     defer e.done.deinit(gpa);
+    // Open, so `pico_ms_cancel` reaches the engine.
+    adopt(&e);
+    defer _ = letGo(&e);
     var slot1: Slot = undefined;
     slot1.cancelled = .init(false);
 
-    const r1 = try e.newRequest(1, ignoreEvent, null);
+    const r1 = try e.newRequest(1, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r1));
     e.retire(r1, &slot1);
     e.reaped(e.takeDone().?);
-    const r2 = try e.newRequest(2, ignoreEvent, null);
+    const r2 = try e.newRequest(2, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r2));
     e.publish(r1, &slot1);
 
@@ -917,6 +1015,22 @@ fn finishBeforePublish(alloc: std.mem.Allocator) !void {
     try testing.expect(r2.cancel_wanted);
     e.untrack(r2);
     try testing.expectEqual(@as(usize, 0), e.live.items.len);
+}
+
+test "pico_ms: a request ends only on its stop set or at its limit: the scheduler's own stops are off" {
+    var e = ledgerEngine(testing.allocator);
+    const ends = [_]u32{ 7, 9 };
+    const r = try e.newRequest(1, &ends, ignoreEvent, null);
+    defer destroy(r);
+    const prompt = [_]u32{ 1, 2, 3 };
+    const p = submission(&e, r, &prompt, 64, samplingOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null));
+    try testing.expectEqualSlices(u32, &ends, p.eos_token_ids);
+    try testing.expectEqual(@as(u32, 64), p.max_tokens);
+    try testing.expect(!p.stop_on_padding);
+    try testing.expect(!p.stop_on_repetition);
+    // The server's own requests keep both.
+    const server: scheduler.SubmitParams = .{ .model = undefined, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &ends, .max_tokens = 64 };
+    try testing.expect(server.stop_on_padding and server.stop_on_repetition);
 }
 
 test "pico_ms: a request that finishes before its submitter publishes is never taken for the next one" {
@@ -932,7 +1046,7 @@ test "pico_ms: a submission refused while close waits does not leave close waiti
     var e = ledgerEngine(gpa);
     defer e.live.deinit(gpa);
     // Tracked, then refused by admission or the scheduler while close is already waiting for it.
-    const r = try e.newRequest(1, ignoreEvent, null);
+    const r = try e.newRequest(1, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r));
     var drained: std.atomic.Value(bool) = .init(false);
     const Close = struct {
@@ -994,7 +1108,7 @@ test "pico_ms: close does not finish while a submitter whose request already fin
     defer e.done.deinit(gpa);
     var slot: Slot = undefined;
     slot.cancelled = .init(false);
-    const r = try e.newRequest(1, ignoreEvent, null);
+    const r = try e.newRequest(1, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r));
     var d: Drain = .{ .e = &e };
     try d.start();
@@ -1012,14 +1126,17 @@ test "pico_ms: close does not finish while a submitter whose request already fin
 test "pico_ms: once close has begun, a new submission, tokenize, detokenize and trim are refused" {
     var e = ledgerEngine(gpa);
     defer e.live.deinit(gpa);
-    const r1 = try e.newRequest(1, ignoreEvent, null);
+    // Open, so each call gets past the handle to the engine's own check.
+    adopt(&e);
+    defer _ = letGo(&e);
+    const r1 = try e.newRequest(1, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r1));
     var d: Drain = .{ .e = &e };
     try d.start();
     // Close is waiting for request 1, with the engine's lock released.
-    const r2 = try e.newRequest(2, ignoreEvent, null);
+    const r2 = try e.newRequest(2, &.{}, ignoreEvent, null);
     const accepted = e.track(r2);
-    if (accepted) e.untrack(r2) else r2.alloc.destroy(r2);
+    if (accepted) e.untrack(r2) else destroy(r2);
     var ids: [4]i32 = undefined;
     // The tokenizer and the scheduler belong to an engine close is about to free: none is touched.
     const tokenized = if (!accepted) pico_ms_tokenize(&e, "a", 1, &ids, ids.len) else -1;
@@ -1033,23 +1150,72 @@ test "pico_ms: once close has begun, a new submission, tokenize, detokenize and 
     try testing.expectEqual(@as(i64, 0), trimmed);
 }
 
+/// Every call that reads the engine, on a handle its close has let go of, from a thread of its own.
+const StaleCalls = struct {
+    e: *Engine,
+    submitted: i32 = 0,
+    tokenized: i32 = 0,
+    detokenized: i32 = 0,
+    trimmed: i64 = -2,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(c: *StaleCalls) void {
+        const prompt = [_]i32{ 1, 2, 3 };
+        c.submitted = pico_ms_submit(c.e, 1, &prompt, prompt.len, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null);
+        var ids: [4]i32 = undefined;
+        c.tokenized = pico_ms_tokenize(c.e, "a", 1, &ids, ids.len);
+        c.detokenized = pico_ms_detokenize(c.e, &prompt, prompt.len, null, 0);
+        c.trimmed = pico_ms_trim(c.e, 1);
+        pico_ms_cancel(c.e, 1);
+        c.done.store(true, .release);
+    }
+};
+
+test "pico_ms: a call on a handle its close has let go of reads nothing of the engine, and a second close does nothing" {
+    var e = ledgerEngine(gpa);
+    defer e.live.deinit(gpa);
+    // What a drained engine says, with room for the prompt: a call that read it would go on to its lock.
+    e.context = 4096;
+    e.closing = true;
+    adopt(&e);
+    // What close does first; a second close finds the handle gone.
+    try testing.expect(letGo(&e));
+    try testing.expect(!letGo(&e));
+    // In place of an engine already freed, its lock is held: a call that took it would wait.
+    e.mu.lockUncancelable(e.io);
+    var c: StaleCalls = .{ .e = &e };
+    const t = try std.Thread.spawn(.{}, StaleCalls.run, .{&c});
+    var waited_ms: u32 = 0;
+    while (!c.done.load(.acquire) and waited_ms < 2_000) : (waited_ms += 10) {
+        std.Io.sleep(theIo(), .fromMilliseconds(10), .awake) catch {};
+    }
+    const returned = c.done.load(.acquire);
+    e.mu.unlock(e.io);
+    t.join();
+    try testing.expect(returned);
+    try testing.expectEqual(@as(i32, 1), c.submitted);
+    try testing.expectEqual(@as(i32, -1), c.tokenized);
+    try testing.expectEqual(@as(i32, -1), c.detokenized);
+    try testing.expectEqual(@as(i64, 0), c.trimmed);
+}
+
 test "pico_ms: a live id is refused, and a closing engine takes no request" {
     var e = ledgerEngine(gpa);
     defer e.live.deinit(gpa);
-    const r1 = try e.newRequest(7, ignoreEvent, null);
+    const r1 = try e.newRequest(7, &.{}, ignoreEvent, null);
     try testing.expect(e.track(r1));
-    const dup = try e.newRequest(7, ignoreEvent, null);
+    const dup = try e.newRequest(7, &.{}, ignoreEvent, null);
     try testing.expect(!e.track(dup));
-    dup.alloc.destroy(dup);
+    destroy(dup);
     e.untrack(r1);
     // Its id is free again once it has left.
-    const again = try e.newRequest(7, ignoreEvent, null);
+    const again = try e.newRequest(7, &.{}, ignoreEvent, null);
     try testing.expect(e.track(again));
     e.untrack(again);
     e.closing = true;
-    const late = try e.newRequest(8, ignoreEvent, null);
+    const late = try e.newRequest(8, &.{}, ignoreEvent, null);
     try testing.expect(!e.track(late));
-    late.alloc.destroy(late);
+    destroy(late);
 }
 
 /// An engine whose scheduler runs with no model, as a headless server boots: its inference thread idles and runs
@@ -1144,7 +1310,7 @@ const Reentry = struct {
             .trim => p.trimmed = pico_ms_trim(p.e, 1 << 30),
             .submit_open => {
                 const prompt = [_]i32{ 1, 2, 3 };
-                p.submitted = pico_ms_submit(p.e, 99, &prompt, prompt.len, 4, 0, 0, ignoreEvent, null);
+                p.submitted = pico_ms_submit(p.e, 99, &prompt, prompt.len, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, ignoreEvent, null);
                 p.opened = pico_ms_open("/nonexistent/pico-ms", 0, &p.err, p.err.len);
             },
         }
@@ -1163,7 +1329,7 @@ fn reenter(call: @FieldType(Reentry, "call")) !Reentry {
     var bare = try Bare.open();
     const e = bare.e;
     var p: Reentry = .{ .e = e, .call = call };
-    const r = try e.newRequest(1, Reentry.cb, &p);
+    const r = try e.newRequest(1, &.{}, Reentry.cb, &p);
     try testing.expect(e.track(r));
     // A deadlock leaves the engine to its stuck threads.
     try onInferenceThread(e, deliverBatch, r);
@@ -1201,13 +1367,22 @@ const Seen = struct {
     late: std.atomic.Value(u32) = .init(0),
     status: std.atomic.Value(i32) = .init(-99),
     usage: [6]i64 = @splat(0),
+    /// The first token of the reply, -1 before it.
+    first: std.atomic.Value(i64) = .init(-1),
+    /// A hash of the reply's tokens in order, to tell two replies apart.
+    digest: std.atomic.Value(u64) = .init(0xcbf29ce484222325),
 
     fn cb(ctx: ?*anyopaque, tokens: ?[*]const i32, n: i32, status: i32, usage: ?*const [6]i64) callconv(.c) void {
         const s: *Seen = @ptrCast(@alignCast(ctx.?));
         if (s.finals.load(.acquire) > 0) _ = s.late.fetchAdd(1, .acq_rel);
         if (status == -1) {
             std.debug.assert(tokens != null and n > 0 and usage == null);
+            _ = s.first.cmpxchgStrong(-1, tokens.?[0], .acq_rel, .acquire);
             _ = s.tokens.fetchAdd(n, .acq_rel);
+            // One request's batches come in order, from one thread.
+            var digest = s.digest.load(.acquire);
+            for (tokens.?[0..@intCast(n)]) |t| digest = (digest ^ @as(u32, @bitCast(t))) *% 0x100000001b3;
+            s.digest.store(digest, .release);
             _ = s.batches.fetchAdd(1, .acq_rel);
             return;
         }
@@ -1255,12 +1430,12 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
     const long = try gpa.alloc(i32, e.context);
     defer gpa.free(long);
     @memset(long, prompt[0]);
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, long.ptr, @intCast(long.len), 8, 0, 0, Seen.cb, &refused));
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, 0, 8, 0, 0, Seen.cb, &refused));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, long.ptr, @intCast(long.len), 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &refused));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &refused));
 
     // Runs to max_tokens.
     var a: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 8, 0, 0, Seen.cb, &a));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &a));
     try a.wait(.final);
     try testing.expectEqual(@as(i32, 3), a.status.load(.acquire));
     try testing.expectEqual(@as(i64, 8), a.tokens.load(.acquire));
@@ -1270,9 +1445,9 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
     // A live id is refused; once cancelled, its final callback still comes, and the id is free again.
     var b: Seen = .{};
     var dup: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, Seen.cb, &b));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &b));
     try b.wait(.batch);
-    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 8, 0, 0, Seen.cb, &dup));
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &dup));
     pico_ms_cancel(h, 2);
     try b.wait(.final);
     try testing.expectEqual(@as(i32, 1), b.status.load(.acquire));
@@ -1280,7 +1455,7 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
 
     // Close with a request running: it is cancelled and has its final callback before close returns.
     var c: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, Seen.cb, &c));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, @intCast(prompt.len), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &c));
     try c.wait(.batch);
     pico_ms_close(h);
     try testing.expectEqual(@as(u32, 1), c.finals.load(.acquire));
@@ -1288,6 +1463,173 @@ test "pico_ms: with a model: refusals get no callback; generation, a live id, ca
 
     for ([_]*Seen{ &refused, &dup }) |s| try testing.expectEqual(@as(u32, 0), s.finals.load(.acquire) + s.batches.load(.acquire));
     for ([_]*Seen{ &a, &b, &c }) |s| try testing.expectEqual(@as(u32, 0), s.late.load(.acquire));
+}
+
+test "pico_ms: with a model: a reply ends on the tokens its request names, and on no others" {
+    const h = try openTestModel(0) orelse return error.SkipZigTest;
+    defer pico_ms_close(h);
+    var buf: [64]i32 = undefined;
+    // Written out in Qwen's chat format, so a Qwen model ends its short answer; any model can read it as text.
+    const prompt = promptOf(h, "<|im_start|>user\nThe capital of France, in one word?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", &buf);
+    const len: i32 = @intCast(prompt.len);
+
+    // A count of stop tokens with none behind it is refused, without a callback.
+    var refused: Seen = .{};
+    try testing.expectEqual(@as(i32, 1), pico_ms_submit(h, 1, prompt.ptr, len, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, 1, Seen.cb, &refused));
+    try testing.expectEqual(@as(u32, 0), refused.finals.load(.acquire));
+
+    // Without a set, the reply ends on one of the model's end tokens.
+    var natural: Seen = .{};
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, len, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &natural));
+    try natural.wait(.final);
+    const first = natural.first.load(.acquire);
+    try testing.expect(first >= 0);
+
+    // A set holding the first token the model writes ends the reply on it, before any token.
+    var stopped: Seen = .{};
+    const stop = [_]i32{@intCast(first)};
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 2, prompt.ptr, len, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, &stop, 1, Seen.cb, &stopped));
+    try stopped.wait(.final);
+    try testing.expectEqual(@as(i32, 0), stopped.status.load(.acquire));
+    try testing.expectEqual(@as(i64, 0), stopped.tokens.load(.acquire));
+    try testing.expectEqual(first, stopped.usage[5]);
+
+    // An empty set runs past the model's end token, to the limit.
+    try testing.expectEqual(@as(i32, 0), natural.status.load(.acquire));
+    const ended = natural.tokens.load(.acquire);
+    var unstopped: Seen = .{};
+    const none = [_]i32{};
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 3, prompt.ptr, len, @intCast(ended + 2), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, &none, 0, Seen.cb, &unstopped));
+    try unstopped.wait(.final);
+    try testing.expectEqual(@as(i32, 3), unstopped.status.load(.acquire));
+    try testing.expectEqual(ended + 2, unstopped.tokens.load(.acquire));
+}
+
+test "pico_ms: a request's sampling settings reach the sampler, and a setting out of range is off" {
+    const seed: u64 = 7;
+    const on = samplingOf(0.8, 0.9, 40, 0.05, 1.1, 20, 0.5, 30, -0.5, 40, &seed);
+    try testing.expectEqual(@as(f32, 0.8), on.temperature);
+    try testing.expectEqual(@as(f32, 0.9), on.top_p);
+    try testing.expectEqual(@as(u32, 40), on.top_k);
+    try testing.expectEqual(@as(?f32, 0.05), on.min_p);
+    try testing.expectEqual(@as(f32, 1.1), on.repeat_penalty);
+    try testing.expectEqual(@as(f32, 0.5), on.presence_penalty);
+    try testing.expectEqual(@as(f32, -0.5), on.frequency_penalty);
+    try testing.expectEqual(@as(?u64, 7), on.seed);
+    try testing.expect(on.mlx_lm);
+    try testing.expectEqual(@as(u32, 20), on.repetition_window);
+    try testing.expectEqual(@as(u32, 30), on.presence_window);
+    try testing.expectEqual(@as(u32, 40), on.frequency_window);
+
+    const nan = std.math.nan(f32);
+    for ([_]SamplingParams{
+        samplingOf(-1, -1, 0, 0, 0, 0, 0, 0, 0, 0, null),
+        samplingOf(0, 2, -3, 1.5, nan, 20, nan, 20, std.math.inf(f32), 20, null),
+        samplingOf(0, 1, 0, 0, 1.1, 0, 0.5, -1, -0.5, 0, null),
+    }) |off| {
+        try testing.expectEqual(@as(f32, 0), off.temperature);
+        try testing.expectEqual(@as(f32, 1), off.top_p);
+        try testing.expectEqual(@as(u32, 0), off.top_k);
+        try testing.expectEqual(@as(?f32, null), off.min_p);
+        try testing.expectEqual(@as(f32, 1), off.repeat_penalty);
+        try testing.expectEqual(@as(f32, 0), off.presence_penalty);
+        try testing.expectEqual(@as(f32, 0), off.frequency_penalty);
+        try testing.expectEqual(@as(?u64, null), off.seed);
+    }
+}
+
+/// The row `out` holds after an eval, `[1, n]` floats.
+fn rowOf(out: mlx.mlx_array, n: usize) ![]const f32 {
+    try mlx.check(mlx.mlx_array_eval(out));
+    return (mlx.mlx_array_data_float32(out) orelse return error.MlxArrayDataNull)[0..n];
+}
+
+test "pico_ms: mlx-lm's filters keep top-p, min-p and top-k on the log-softmax, and the temperature comes after" {
+    const filters = @import("engines/mlx/sampling/filters.zig");
+    const s = mlx.gpuStream();
+    const probs = [_]f32{ 0.5, 0.2, 0.15, 0.1, 0.05 };
+    var data: [5]f32 = undefined;
+    for (&data, probs) |*d, p| d.* = @log(p);
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 5 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const inf = std.math.inf(f32);
+    // At temperature 2 the server's order keeps more of each: the tempered distribution is flatter. top-p 0.6 keeps
+    // three there, min-p 0.25 all five.
+    const cases = [_]struct { sampling: SamplingParams, kept: [5]bool }{
+        .{ .sampling = .{ .temperature = 2, .top_p = 0.6, .mlx_lm = true }, .kept = .{ true, true, false, false, false } },
+        .{ .sampling = .{ .temperature = 2, .min_p = 0.25, .mlx_lm = true }, .kept = .{ true, true, true, false, false } },
+        .{ .sampling = .{ .temperature = 2, .top_k = 2, .mlx_lm = true }, .kept = .{ true, true, false, false, false } },
+        .{ .sampling = .{ .temperature = 2, .top_p = 0.9, .top_k = 4, .min_p = 0.25, .mlx_lm = true }, .kept = .{ true, true, true, false, false } },
+    };
+    for (cases) |c| {
+        var out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out);
+        try filters.applyMlxLmFilters(&out, logits, c.sampling, s);
+        for (try rowOf(out, 5), c.kept, probs) |got, kept, p| {
+            if (kept) try testing.expectApproxEqAbs(@log(p) / 2, got, 1e-5) else try testing.expectEqual(-inf, got);
+        }
+    }
+    // With no filter on, the logits scaled by the temperature.
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    try filters.applyMlxLmFilters(&out, logits, .{ .temperature = 0.5, .mlx_lm = true }, s);
+    for (try rowOf(out, 5), data) |got, x| try testing.expectApproxEqAbs(x * 2, got, 1e-5);
+}
+
+test "pico_ms: mlx-lm's penalties each read their window of the prompt and the reply, in turn" {
+    const filters = @import("engines/mlx/sampling/filters.zig");
+    const s = mlx.gpuStream();
+    var data = [_]f32{ 2, 2, 2, 2, 2, -2, 2, 2 };
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    var out = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out);
+    // Prompt then reply: 1 2 3 | 3 4. Repetition reads 3 4, presence 3 3 4, frequency all five.
+    try filters.applyWindowedPenalties(&out, logits, &.{ 1, 2, 3 }, &.{ 3, 4 }, .{
+        .repeat_penalty = 2,
+        .presence_penalty = 0.5,
+        .frequency_penalty = 0.25,
+        .mlx_lm = true,
+        .repetition_window = 2,
+        .presence_window = 3,
+        .frequency_window = 5,
+    }, s);
+    try testing.expectEqualSlices(f32, &.{ 2, 1.75, 1.75, 0, 0.25, -2, 2, 2 }, try rowOf(out, 8));
+}
+
+test "pico_ms: under mlx-lm's penalties the first draw reads the prompt" {
+    const pipeline = @import("engines/mlx/generate/pipeline.zig");
+    const evalLazyToken = @import("engines/mlx/sampling/params.zig").evalLazyToken;
+    const s = mlx.gpuStream();
+    var data = [_]f32{ 1, 2, 0, 3 };
+    const logits = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const prompt = [_]u32{ 0, 3 };
+    const server: SamplingParams = .{ .temperature = 0, .repeat_penalty = 100 };
+    try testing.expectEqual(@as(u32, 3), try evalLazyToken(pipeline.samplePenalized(logits, &prompt, &.{}, server, s)));
+    var mlx_lm = server;
+    mlx_lm.mlx_lm = true;
+    mlx_lm.repetition_window = 1;
+    try testing.expectEqual(@as(u32, 1), try evalLazyToken(pipeline.samplePenalized(logits, &prompt, &.{}, mlx_lm, s)));
+}
+
+test "pico_ms: with a model: a seeded sample repeats" {
+    const h = try openTestModel(0) orelse return error.SkipZigTest;
+    defer pico_ms_close(h);
+    var buf: [64]i32 = undefined;
+    const prompt = promptOf(h, "Once upon a time", &buf);
+    const len: i32 = @intCast(prompt.len);
+    const seed: u64 = 42;
+    const none = [_]i32{};
+    var runs: [2]Seen = .{ .{}, .{} };
+    for (&runs, 1..) |*run, id| {
+        // Sampled at temperature 1, to its limit, so both replies are as long.
+        try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, id, prompt.ptr, len, 24, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, &seed, &none, 0, Seen.cb, run));
+        try run.wait(.final);
+    }
+    try testing.expectEqual(@as(i64, 24), runs[0].tokens.load(.acquire));
+    try testing.expectEqual(runs[0].tokens.load(.acquire), runs[1].tokens.load(.acquire));
+    try testing.expectEqual(runs[0].digest.load(.acquire), runs[1].digest.load(.acquire));
 }
 
 test "pico_ms: with a model: racing submitters each get exactly one final callback per accepted request" {
@@ -1304,7 +1646,7 @@ test "pico_ms: with a model: racing submitters each get exactly one final callba
             for (&s.seen, &s.accepted, 0..) |*seen, *ok, i| {
                 const id = base + i;
                 // Short requests: they finish while their submitter is still on its way out of submit.
-                ok.* = pico_ms_submit(handle, id, ids.ptr, @intCast(ids.len), 1 + @as(i32, @intCast(i % 3)), 0, 0, Seen.cb, seen) == 0;
+                ok.* = pico_ms_submit(handle, id, ids.ptr, @intCast(ids.len), 1 + @as(i32, @intCast(i % 3)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, seen) == 0;
                 if (i % 4 == 0) pico_ms_cancel(handle, id);
             }
         }
@@ -1356,7 +1698,7 @@ test "pico_ms: with a model: a memory limit holds its context, MLX's pool and wi
     var buf: [64]i32 = undefined;
     const prompt = promptOf(h, "The capital of France is", &buf);
     var a: Seen = .{};
-    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 4, 0, 0, Seen.cb, &a));
+    try testing.expectEqual(@as(i32, 0), pico_ms_submit(h, 1, prompt.ptr, @intCast(prompt.len), 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, null, -1, Seen.cb, &a));
     try a.wait(.final);
     try testing.expectEqual(@as(i64, 4), a.usage[2]);
     var mem: [3]i64 = undefined;

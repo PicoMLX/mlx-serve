@@ -670,6 +670,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     };
     slot.prefill_interleaved_ns = interleave_ctx.decode_ns;
     gen.timeout_ns = slot.timeout_ns;
+    gen.stop_on_padding = slot.stop_on_padding;
     gen.logprobs_n = slot.logprobs_n;
     gen.warm = slot.warm;
     if (slot.times_rounds) gen.timeRounds();
